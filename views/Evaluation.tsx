@@ -269,11 +269,11 @@ const Evaluation: React.FC<EvaluationProps> = ({ users = [], logs = [], auditLog
     : '决策路由';
 
   return (
-    <div className="w-full p-4 sm:p-6 bg-white border border-slate-200 rounded-sm font-sans space-y-5">
-      {/* 顶部标题 */}
-      <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-        <div className="flex items-center gap-2">
-          <h3 className="text-base md:text-lg font-bold text-slate-900">全员{t('value_evaluation', '价值评价')}贡献矩阵</h3>
+    <div className="w-full p-4 sm:p-6 bg-white border border-slate-200 rounded-sm font-sans space-y-4">
+      {/* 顶栏说明与档位折叠控制 */}
+      <div className="flex items-center justify-between text-xs text-slate-500">
+        <div className="flex items-center gap-1.5">
+          <span>档位分布（点击卡片可按档位筛选）</span>
           <InfoTip
             title="价值评价口径"
             content="按当期收产包与成本包核算月损益、月效率及年度累计效率，自动映射 S / A / B / C 四档管理决策路由。"

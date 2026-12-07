@@ -105,7 +105,7 @@ export const TradingTab: React.FC<TradingTabProps> = ({
                     </td>
                     <td className="px-4 py-2.5">
                       <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">{tx.type}</span>
-                      {tx.miningId && <p className="text-[11px] font-medium text-slate-500 mt-0.5">矿山: {tx.miningId}</p>}
+                      {tx.miningId && <p className="text-[11px] font-medium text-slate-500 mt-0.5">项目: {tx.miningId}</p>}
                     </td>
                     <td className="px-4 py-2.5">
                       <div className="flex items-center space-x-2 text-xs font-medium text-slate-800">

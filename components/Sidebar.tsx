@@ -16,7 +16,6 @@ interface SidebarProps {
 }
 
 const TAB_TO_TERM_KEY: Record<string, string> = {
-  resources: 'mining_resource',
   audit: 'value_audit',
   evaluation: 'value_evaluation',
   reservoir: 'admin_management',

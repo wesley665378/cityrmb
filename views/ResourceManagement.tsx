@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { Loader2, RefreshCw, AlertCircle, CheckCircle2, Download } from 'lucide-react';
-import { User, MiningResource, RefineType, Role, ResourceStatus, ValueCreationLog, InternalTransaction, RefineCategory, SystemConfig } from '../types';
+import { User, MiningResource, RefineType, Role, ProjectStatus, ValueCreationLog, InternalTransaction, RefineCategory, SystemConfig } from '../types';
 import { isSystemAdmin, canExportExcel, getExportButtonTitle, EXPORT_DISABLED_TOOLTIP } from '../src/utils/accessControl';
 import { BusinessDateFilter } from '../src/components/BusinessDateFilter';
 import { getLocalMonthString } from '../src/utils/dateUtils';
@@ -74,6 +74,8 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
   const [customValueFactor, setCustomValueFactor] = useState<number | undefined>(undefined);
   const [category, setCategory] = useState<'100%' | '据实'>('100%');
   const [refineTypeFactors, setRefineTypeFactors] = useState<Record<string, { customRevenueFactor?: number; customValueFactor?: number }>>({});
+  const [revenueQuotaInput, setRevenueQuotaInput] = useState<string>('');
+  const [valueQuotaInput, setValueQuotaInput] = useState<string>('');
   const [totalMonths, setTotalMonths] = useState<number>(12);
   const [monthN, setMonthN] = useState<number>(1);
 
@@ -105,26 +107,26 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
 
   const handleDownloadTemplate = () => {
     const templateData = [{
-      '矿山编号': 'R001',
+      '项目编号': 'R001',
       '提炼类型': RefineType.Enterprise,
       '款初': 100000,
       '产初': 100000,
       '收款指派': units[0] || '默认单元',
       '产值指派': units[0] || '默认单元',
       '核算类别': '100%',
-      '摘要': '示例矿山说明(选填)'
+      '摘要': '示例项目说明(选填)'
     }];
     const worksheet = XLSX.utils.json_to_sheet(templateData);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, '矿山资源模板');
-    exportWorkbook(workbook, '矿山资源导入模板.xlsx');
+    XLSX.utils.book_append_sheet(workbook, worksheet, '项目资源模板');
+    exportWorkbook(workbook, '项目资源导入模板.xlsx');
   };
 
   const handleDownloadFailedRows = () => {
     if (failedImportRows.length === 0) return;
     const dataToExport = failedImportRows.map(row => ({
       '行号': row.lineNum,
-      '矿山编号': row.miningId,
+      '项目编号': row.miningId,
       '提炼类型': row.raw['提炼类型'] || row.raw['类型'] || '',
       '款初(原始)': row.raw['款初'] ?? row.raw['收款上限'] ?? row.raw['收款额度'] ?? '',
       '产初(原始)': row.raw['产初'] ?? row.raw['产值上限'] ?? row.raw['产值额度'] ?? '',
@@ -137,7 +139,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
     const worksheet = XLSX.utils.json_to_sheet(dataToExport);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "导入失败明细");
-    exportWorkbook(workbook, buildExcelFilename("矿山资源批量导入失败明细"));
+    exportWorkbook(workbook, buildExcelFilename("项目资源批量导入失败明细"));
   };
 
   const handleConfirmExecuteImport = async () => {
@@ -163,7 +165,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       });
 
       await Promise.race([saveOperation(), timeoutPromise]);
-      toast.success(`批量导入完成：新增 ${pendingImportResources.length} 个矿山资源`);
+      toast.success(`批量导入完成：新增 ${pendingImportResources.length} 个项目资源`);
       setPendingImportResources([]);
       setFailedImportRows([]);
     } catch (err: any) {
@@ -219,13 +221,13 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
         const row = cleanedRows[i];
         const lineNum = i + 2;
 
-        const idRaw = row['矿山编号'] ?? row['ID'];
+        const idRaw = row['项目编号'] ?? row['矿山编号'] ?? row['ID'];
         if (idRaw === undefined || idRaw === null || String(idRaw).trim() === '') {
           failedRows.push({
             lineNum,
             miningId: '未填写',
             raw: row,
-            reason: '缺少矿山编号'
+            reason: '缺少项目编号'
           });
           continue;
         }
@@ -237,7 +239,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
             lineNum,
             miningId: id,
             raw: row,
-            reason: '文件内存在重复的矿山编号'
+            reason: '文件内存在重复的项目编号'
           });
           continue;
         }
@@ -247,7 +249,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
             lineNum,
             miningId: id,
             raw: row,
-            reason: '系统中已存在该矿山编号'
+            reason: '系统中已存在该项目编号'
           });
           continue;
         }
@@ -304,7 +306,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
           incentiveOutput5: 0,
           incentiveCollection2: 0,
           category: cat as '100%' | '据实',
-          status: ResourceStatus.Exploring,
+          projectStatus: ProjectStatus.InProgress,
           version: 1,
           isPaused: false,
           totalMonths: 12,
@@ -439,27 +441,57 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
     return aggregateMiningQuadrantsFromLogs(logs, filteredResources, undefined, appliedFilters.selectedUnitFilter, managedUsers);
   }, [logs, filteredResources, appliedFilters.selectedUnitFilter, managedUsers]);
 
+  // 改款初或切换提炼类型：以当前比例为准重算收款额度（避免基数一变把比例漂掉）
+  useEffect(() => {
+    const revFactor = selectedType ? refineTypeFactors[selectedType]?.customRevenueFactor : undefined;
+    if (revFactor !== undefined) {
+      const baseRev = Math.max(0, Math.round(Number(revenueCapacity) || 0));
+      setRevenueQuotaInput(String(Math.round(baseRev * revFactor)));
+    } else {
+      setRevenueQuotaInput('');
+    }
+  }, [revenueCapacity, selectedType]);
+
+  // 改产初或切换提炼类型：以当前比例为准重算产值额度（避免基数一变把比例漂掉）
+  useEffect(() => {
+    const valFactor = selectedType ? refineTypeFactors[selectedType]?.customValueFactor : undefined;
+    if (valFactor !== undefined) {
+      const baseVal = Math.max(0, Math.round(Number(valueCapacity) || 0));
+      setValueQuotaInput(String(Math.round(baseVal * valFactor)));
+    } else {
+      setValueQuotaInput('');
+    }
+  }, [valueCapacity, selectedType]);
+
   const handleEdit = (res: MiningResource) => {
+    const firstType = res.types[0] || null;
     setEditingId(res.id);
     setNewMiningId(res.id);
-    setSelectedType(res.types[0] || null);
-    // 统一步骤：UI 显示为合同毛额基准，存库为 0.933 提纯后净值 (优先读 initial* 避免读错字段)
+    setSelectedType(firstType);
+    // 统一步骤：UI 显示为业务下达款初/产初基准，存库为 0.933 提纯后净值 (优先读 initial* 避免读错字段)
     const initialRev = getInitialRevenueCapacity(res);
     const initialVal = getInitialValueCapacity(res);
-    setRevenueCapacity(roundMoney(initialRev / 0.933));
-    // 产值侧与收款侧对称：库存已是提纯净值，表单展示毛额时用 ÷0.933 反推；
-    // 兼容保护：若为未校准历史存量（产初仍为毛额，如 initialVal ≈ round(initialRev / 0.933)），则直接使用该毛额，避免二次反推
-    const isLegacyGrossVal = initialRev > 0 && initialVal > 0 && (
+    const revCapDisplay = roundMoney(initialRev / 0.933);
+    // 产值侧与收款侧对称：库存已是提纯净值，表单展示产初时用 ÷0.933 反推；
+    // 兼容保护：若为未校准历史存量（产初仍为原始下达数，如 initialVal ≈ round(initialRev / 0.933)），则直接使用该下达数，避免二次反推
+    const isLegacyUnpurifiedVal = initialRev > 0 && initialVal > 0 && (
       Math.abs(initialVal - Math.round(initialRev / 0.933)) <= 3 ||
       (initialVal > initialRev && Math.abs(Math.round(initialVal * 0.933) - initialRev) <= 3)
     );
-    setValueCapacity(isLegacyGrossVal ? roundMoney(initialVal) : roundMoney(initialVal / 0.933));
+    const valCapDisplay = isLegacyUnpurifiedVal ? roundMoney(initialVal) : roundMoney(initialVal / 0.933);
+    setRevenueCapacity(revCapDisplay);
+    setValueCapacity(valCapDisplay);
     setAssigneeRevenue(res.assignedToRevenue || res.assignedTo || '');
     setAssigneeValue(res.assignedToValue || res.assignedTo || '');
     setDescription(res.description || '');
     setCustomRevenueFactor(res.customRevenueFactor);
     setCustomValueFactor(res.customValueFactor);
-    setRefineTypeFactors(res.refineTypeFactors || {});
+    const nextFactors = res.refineTypeFactors || {};
+    setRefineTypeFactors(nextFactors);
+    const revFactor = firstType ? nextFactors[firstType]?.customRevenueFactor : undefined;
+    const valFactor = firstType ? nextFactors[firstType]?.customValueFactor : undefined;
+    setRevenueQuotaInput(revFactor !== undefined ? String(Math.round(Math.max(0, revCapDisplay) * revFactor)) : '');
+    setValueQuotaInput(valFactor !== undefined ? String(Math.round(Math.max(0, valCapDisplay) * valFactor)) : '');
     setCategory(res.category || '100%');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -476,6 +508,8 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
     setCustomRevenueFactor(undefined);
     setCustomValueFactor(undefined);
     setRefineTypeFactors({});
+    setRevenueQuotaInput('');
+    setValueQuotaInput('');
     setCategory('100%');
   };
 
@@ -485,7 +519,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       return;
     }
     showConfirm(
-      `删除后该矿山 [${id}] 及其关联数据将不可恢复，确定删除？`,
+      `删除后该项目 [${id}] 及其关联数据将不可恢复，确定删除？`,
       async () => {
         await onDeleteResource(id);
       },
@@ -499,27 +533,45 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
     e.preventDefault();
     
     if (!isNpcxie && !isAdmin) {
-      showAlert('权限不足：您无权下达矿山资源指令。');
+      showAlert('权限不足：您无权下达项目资源指令。');
       return;
     }
 
     if (!newMiningId || !selectedType || !assigneeRevenue || !assigneeValue) {
-      showAlert('请完整填写矿山资源分配参数。');
+      showAlert('请完整填写项目资源分配参数。');
       return;
     }
 
-    if (customRevenueFactor !== undefined && (customRevenueFactor < 0 || customRevenueFactor > 1)) {
-      showAlert('异常输入拦截：自定义收款系数必须在 0 到 1.0 (0% - 100%) 之间，避免配置超过 100% 的异常系数。');
+    const activeTypeFactors = selectedType ? refineTypeFactors[selectedType] : undefined;
+    const activeRevFactor = activeTypeFactors?.customRevenueFactor ?? customRevenueFactor;
+    const activeValFactor = activeTypeFactors?.customValueFactor ?? customValueFactor;
+
+    if (activeRevFactor !== undefined && (activeRevFactor < 0 || activeRevFactor > 1)) {
+      showAlert('异常输入拦截：自定义收款比例必须在 0 到 1 之间。');
       return;
     }
 
-    if (customValueFactor !== undefined && (customValueFactor < 0 || customValueFactor > 1)) {
-      showAlert('异常输入拦截：自定义产值系数必须在 0 到 1.0 (0% - 100%) 之间，避免配置超过 100% 的异常系数。');
+    if (activeValFactor !== undefined && (activeValFactor < 0 || activeValFactor > 1)) {
+      showAlert('异常输入拦截：自定义产值比例必须在 0 到 1 之间。');
       return;
+    }
+
+    if ((activeRevFactor ?? 0) + (activeValFactor ?? 0) > 1 + 1e-6) {
+      showAlert('异常输入拦截：收款比例 + 产值比例不能超过 1（100%）。');
+      return;
+    }
+
+    for (const [tKey, pair] of Object.entries(refineTypeFactors)) {
+      const rF = pair?.customRevenueFactor ?? 0;
+      const vF = pair?.customValueFactor ?? 0;
+      if (rF + vF > 1 + 1e-6) {
+        showAlert(`异常输入拦截：【${tKey}】的收款比例 + 产值比例合计（${((rF + vF) * 100).toFixed(2).replace(/\.?0+$/, '')}%）超过 100%，请修正后再保存。`);
+        return;
+      }
     }
 
     if (!editingId && resources.some(r => r.id === newMiningId)) {
-      showAlert(`冲突：矿山编号 [${newMiningId}] 已存在。`);
+      showAlert(`冲突：项目编号 [${newMiningId}] 已存在。`);
       return;
     }
 
@@ -529,7 +581,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
     const isOutsourced = selectedType === RefineType.Outsourced;
     let authorizedQuota = undefined;
     
-    // 统一步骤（SSOT）：款初与产初双轨存库均为提纯后净值（一律使用 mineInitialNetAmount ×0.933 提纯后存库，严禁产值按 1:1 毛额存库）
+    // 统一步骤（SSOT）：款初与产初双轨存库均为提纯后净值（一律使用 mineInitialNetAmount ×0.933 提纯后存库，严禁产值按 1:1 未提纯数存库）
     const purifiedRevenueCapacity = mineInitialNetAmount(revenueCapacity);
     const purifiedValueCapacity = mineInitialNetAmount(valueCapacity);
 
@@ -596,7 +648,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       incentiveOutput5: existingResource ? (existingResource.incentiveOutput5 || 0) : 0,
       incentiveCollection2: existingResource ? (existingResource.incentiveCollection2 || 1) : 0,
       category: category,
-      status: ResourceStatus.Exploring,
+      projectStatus: existingResource?.projectStatus ?? ProjectStatus.InProgress,
       customRevenueFactor: customRevenueFactor,
       customValueFactor: customValueFactor,
       refineTypeFactors: refineTypeFactors,
@@ -621,10 +673,10 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       ? resources.map(r => r.id === editingId ? resourceData : r)
       : [...resources, resourceData];
 
-    const actionText = editingId ? '保存矿山指令' : '下达矿山指令';
+    const actionText = editingId ? '保存项目指令' : '下达项目指令';
     const summaryConfirmText = description.trim() ? `\n【摘要】${description.trim()}` : '';
     showConfirm(
-      `确定${actionText}？\n\n【矿山编号】${newMiningId}\n【提炼类型】${selectedType}\n【收款指派】${assigneeRevenue}\n【产值指派】${assigneeValue}\n【款初】${formatMoney(purifiedRevenueCapacity)}\n【产初】${formatMoney(purifiedValueCapacity)}${summaryConfirmText}`,
+      `确定${actionText}？\n\n【项目编号】${newMiningId}\n【提炼类型】${selectedType}\n【收款指派】${assigneeRevenue}\n【产值指派】${assigneeValue}\n【款初】${formatMoney(purifiedRevenueCapacity)}\n【产初】${formatMoney(purifiedValueCapacity)}${summaryConfirmText}`,
       async () => {
         setIsSaving(true);
         try {
@@ -649,7 +701,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       return;
     }
     const dataToExport = filteredResources.map(res => ({
-      '矿山编号': res.id,
+      '项目编号': res.id,
       '提炼类型': res.types.join(', '),
       '款初': getInitialRevenueCapacity(res),
       '产初': getInitialValueCapacity(res),
@@ -659,13 +711,13 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       '产值指派': res.assignedToValue || res.assignedTo,
       '摘要': res.description || '—',
       '核算类别': res.category || '100%',
-      '矿山状态': formatProjectStatusLabel(deriveProjectStatus(res).status)
+      '项目状态': formatProjectStatusLabel(deriveProjectStatus(res).status)
     }));
 
     const worksheet = XLSX.utils.json_to_sheet(dataToExport);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "矿山资源分配记录");
-    exportWorkbook(workbook, buildExcelFilename("矿山资源分配记录"));
+    XLSX.utils.book_append_sheet(workbook, worksheet, "项目资源分配记录");
+    exportWorkbook(workbook, buildExcelFilename("项目资源分配记录"));
   };
 
   const queriedResource = useMemo(() => {
@@ -678,7 +730,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
     if (e) e.preventDefault();
     const normalized = normalizeMiningId(searchMiningId);
     if (!normalized) {
-      showAlert('请输入要查询的矿山编号。');
+      showAlert('请输入要查询的项目编号。');
       return;
     }
     const matched = resources.find(r => normalizeMiningId(r.id) === normalized);
@@ -695,8 +747,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       {/* 权限受控：仅系统管理员（Admin）与 npcxie 显示查询入口 */}
       {canQuery && (
         <Card
-          title={`${t('mining_resource', '矿山资源')}查询`}
-          headerAction={<span className="text-[12px] text-slate-400 font-normal">npcxie · 全景穿透</span>}
+          title="按编号穿透查询"
           noPadding
         >
           <div className="p-4 md:p-6 space-y-4">
@@ -707,7 +758,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                   type="text"
                   value={searchMiningId}
                   onChange={(e) => setSearchMiningId(e.target.value)}
-                  placeholder="输入矿山编号，例如 LH26AP00001"
+                  placeholder="输入项目编号，例如 LH26AP00001"
                   className="w-full bg-white border border-slate-200 rounded-md px-3 py-2 text-[13px] font-bold text-slate-800 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 transition-all h-10 placeholder:text-[#94a3b8]"
                 />
                 {searchMiningId && (
@@ -735,7 +786,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
             {/* 说明文字 */}
             <div className="bg-[#fafbfc] border-l-2 border-blue-600 p-3 rounded-md">
               <p className="text-[12px] text-slate-600 leading-relaxed">
-                输入矿山编号后，将穿透查询以下四块台账：主档、价值创造（jzcz）、动态消耗（dtcb）与内部交易（nbjy）。
+                输入项目编号后，将穿透查询以下四块台账：主档、价值创造（jzcz）、动态消耗（dtcb）与内部交易（nbjy）。
               </p>
             </div>
 
@@ -784,7 +835,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                     />
                   </div>
                   <div className="flex items-center justify-between py-2">
-                    <label className="text-[13px] text-slate-600 font-medium">矿山状态</label>
+                    <label className="text-[13px] text-slate-600 font-medium">项目状态</label>
                     <input
                       type="text"
                       value={customStatusFilter}
@@ -847,7 +898,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                 总览
               </h3>
               <span className="text-[10px] font-black text-slate-400 tracking-widest uppercase">
-                共 {filteredResources.length} 座矿山
+                共 {filteredResources.length} 个项目
               </span>
             </div>
 
@@ -937,27 +988,17 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
       })()}
 
       {/* 资源分配表单 */}
-      <Card className={`${UI_TOKENS.RADIUS_PANEL} p-6 md:p-12 relative overflow-hidden`}>
-        <div className="absolute top-0 right-0 p-6 md:p-12 opacity-[0.03] pointer-events-none">
-           <span className="text-[8rem] md:text-[12rem]">🗺️</span>
-        </div>
-        
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-8 md:mb-12 relative z-10 gap-4">
-          <div>
-            <h3 className="text-2xl md:text-3xl font-black text-slate-900 tracking-tighter uppercase flex items-center">
-              <span className="w-10 h-10 md:w-14 md:h-14 bg-blue-600 rounded-xl md:rounded-[1.5rem] flex items-center justify-center text-white mr-4 md:mr-6 shadow-2xl shadow-blue-500/20">📍</span>
-              {editingId ? '编辑提炼资源' : '提炼任务分配中心'}
-            </h3>
-            <p className="text-[10px] text-slate-400 font-black mt-2 ml-14 md:ml-20 tracking-[0.4em]">
-              {isNpcxie ? '核心确权分配模式' : '最高管理员全局分配模式'}
-            </p>
-          </div>
+      <Card className={`${UI_TOKENS.RADIUS_PANEL} p-6 md:p-8 relative overflow-hidden`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-6 pb-3 border-b border-slate-100 relative z-10 gap-3">
+          <h3 className="text-base font-bold text-slate-900 tracking-tight">
+            {editingId ? `编辑项目资源 (${editingId})` : '新增项目资源'}
+          </h3>
           {editingId && (
             <button 
               type="button"
               onClick={handleCancelEdit} 
               disabled={isSaving}
-              className="px-6 py-2 bg-slate-100 text-slate-400 font-black rounded-xl text-xs hover:bg-slate-200 self-start sm:self-auto disabled:opacity-50"
+              className="px-4 py-1.5 bg-slate-100 text-slate-600 font-semibold rounded-lg text-xs hover:bg-slate-200 self-start sm:self-auto disabled:opacity-50"
             >
               取消编辑
             </button>
@@ -966,25 +1007,36 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
         
         <form onSubmit={handleAdd} className="space-y-6 md:space-y-8 relative z-10">
           {/* 表单字段横向单行排布 (不换行，支持窄屏横向滚动) */}
+          <input
+            id="excel-import-input"
+            type="file"
+            accept=".xlsx, .xls"
+            className="hidden"
+            disabled={importLoading || isPersistingImport || isImportConfirmPending || isImportResultModalOpen}
+            onChange={handleResourceImport}
+          />
           <div className="overflow-x-auto pb-2 custom-scrollbar">
-            <div className="flex flex-row flex-nowrap items-start gap-3 w-full min-w-[1020px]">
-              {/* 矿山编号 (唯一定量) */}
-              <div className="space-y-2 flex-[3.2] min-w-[320px] shrink-0">
-                <label className="text-[11px] font-black text-slate-500 uppercase tracking-wider h-5 flex items-center">矿山编号 (唯一定量)</label>
-                <div className="flex gap-2 w-full">
+            <div className="flex flex-row flex-nowrap items-start gap-4 w-full min-w-[996px]">
+              {/* 项目编号 (唯一定量) */}
+              <div className="flex flex-col gap-[6px] flex-[3.2] min-w-[360px]">
+                <label className="text-xs font-bold leading-[20px] h-[20px] text-slate-500 tracking-wider flex items-center whitespace-nowrap shrink-0">
+                  项目编号 (唯一定量)
+                </label>
+                <div className="flex items-center gap-2 w-full h-[36px] box-border">
                   <input
                     type="text"
                     value={newMiningId}
                     onChange={(e) => setNewMiningId(e.target.value)}
                     disabled={!!editingId}
-                    className="flex-1 min-w-0 w-full bg-white border border-slate-200 rounded-md px-3 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all placeholder:text-[#94a3b8] disabled:opacity-50 text-[13px] h-10"
-                    placeholder="自动匹配矿山编号"
+                    className="flex-1 min-w-[110px] h-[36px] box-border bg-white border border-slate-200 rounded-md px-3 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all placeholder:text-[#94a3b8] disabled:opacity-50"
+                    placeholder="自动匹配项目编号"
+                    title={newMiningId || '自动匹配项目编号'}
                     required
                   />
                   <button
                     type="button"
                     onClick={handleDownloadTemplate}
-                    className="px-2.5 bg-slate-50 text-slate-600 border border-slate-200 rounded-md text-[11px] font-black hover:bg-slate-100 transition-all flex items-center shadow-xs whitespace-nowrap h-10 shrink-0 cursor-pointer"
+                    className="h-[36px] box-border px-2.5 bg-slate-50 text-slate-600 border border-slate-200 rounded-md font-bold hover:bg-slate-100 transition-all inline-flex items-center justify-center shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
                     title="下载导入模板"
                   >
                     📄 模板
@@ -993,23 +1045,15 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                     type="button"
                     onClick={() => document.getElementById('excel-import-input')?.click()}
                     disabled={importLoading || isPersistingImport || isImportConfirmPending || isImportResultModalOpen}
-                    className="px-2.5 bg-blue-50 text-blue-600 border border-blue-200 rounded-md text-[11px] font-black hover:bg-blue-100 transition-all flex items-center shadow-xs whitespace-nowrap h-10 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                    title={`批量导入${t('mining_resource', '矿山资源')}`}
+                    className="h-[36px] box-border px-2.5 bg-blue-50 text-blue-600 border border-blue-200 rounded-md font-bold hover:bg-blue-100 transition-all inline-flex items-center justify-center shadow-xs whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    title={`批量导入${t('mining_resource', '项目资源')}`}
                   >
                     {importLoading ? '解析中...' : isPersistingImport ? '落库中...' : '📥 导入'}
                   </button>
-                  <input
-                    id="excel-import-input"
-                    type="file"
-                    accept=".xlsx, .xls"
-                    className="hidden"
-                    disabled={importLoading || isPersistingImport || isImportConfirmPending || isImportResultModalOpen}
-                    onChange={handleResourceImport}
-                  />
                   <select
                     value={category}
                     onChange={(e) => setCategory(e.target.value as '100%' | '据实')}
-                    className="w-18 shrink-0 bg-white border border-slate-200 rounded-md px-1.5 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all cursor-pointer text-[13px] h-10"
+                    className="h-[36px] box-border min-w-[74px] shrink-0 bg-white border border-slate-200 rounded-md px-2 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all cursor-pointer"
                     required
                   >
                     <option value="100%">100%</option>
@@ -1019,42 +1063,48 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
               </div>
 
               {/* 款初 */}
-              <div className="space-y-2 flex-[1] min-w-[90px]">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider h-5 flex items-center">
+              <div className="flex flex-col gap-[6px] flex-1 min-w-[96px]">
+                <label className="text-xs font-bold leading-[20px] h-[20px] text-slate-500 tracking-wider flex items-center whitespace-nowrap shrink-0">
                   款初
                 </label>
                 <input
                   type="number"
                   value={revenueCapacity}
-                  onChange={(e) => setRevenueCapacity(Number(e.target.value))}
-                  className="w-full bg-white border border-slate-200 rounded-md px-3 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-900 font-mono transition-all text-[13px] h-10"
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value);
+                    setRevenueCapacity(nextVal);
+                    setValueCapacity(nextVal);
+                  }}
+                  className="w-full min-w-[80px] h-[36px] box-border bg-white border border-slate-200 rounded-md px-3 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-900 font-mono tabular-nums transition-all"
                   min="0"
                   required
                 />
               </div>
 
               {/* 产初 */}
-              <div className="space-y-2 flex-[1] min-w-[90px]">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider h-5 flex items-center">
+              <div className="flex flex-col gap-[6px] flex-1 min-w-[96px]">
+                <label className="text-xs font-bold leading-[20px] h-[20px] text-slate-500 tracking-wider flex items-center whitespace-nowrap shrink-0">
                   产初
                 </label>
                 <input
                   type="number"
                   value={valueCapacity}
                   onChange={(e) => setValueCapacity(Number(e.target.value))}
-                  className="w-full bg-white border border-slate-200 rounded-md px-3 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-900 font-mono transition-all text-[13px] h-10"
+                  className="w-full min-w-[80px] h-[36px] box-border bg-white border border-slate-200 rounded-md px-3 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-900 font-mono tabular-nums transition-all"
                   min="0"
                   required
                 />
               </div>
 
               {/* 收款指派 */}
-              <div className="space-y-2 flex-[1.2] min-w-[110px]">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider h-5 flex items-center">收款指派</label>
+              <div className="flex flex-col gap-[6px] flex-[1.2] min-w-[112px]">
+                <label className="text-xs font-bold leading-[20px] h-[20px] text-slate-500 tracking-wider flex items-center whitespace-nowrap shrink-0">
+                  收款指派
+                </label>
                 <select
                   value={assigneeRevenue}
                   onChange={(e) => setAssigneeRevenue(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-md px-2.5 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all cursor-pointer text-[13px] h-10"
+                  className="w-full min-w-[100px] h-[36px] box-border bg-white border border-slate-200 rounded-md px-2.5 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all cursor-pointer"
                   required
                 >
                   <option value="">选择...</option>
@@ -1065,12 +1115,14 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
               </div>
 
               {/* 产值指派 */}
-              <div className="space-y-2 flex-[1.2] min-w-[110px]">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider h-5 flex items-center">产值指派</label>
+              <div className="flex flex-col gap-[6px] flex-[1.2] min-w-[112px]">
+                <label className="text-xs font-bold leading-[20px] h-[20px] text-slate-500 tracking-wider flex items-center whitespace-nowrap shrink-0">
+                  产值指派
+                </label>
                 <select
                   value={assigneeValue}
                   onChange={(e) => setAssigneeValue(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-md px-2.5 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all cursor-pointer text-[13px] h-10"
+                  className="w-full min-w-[100px] h-[36px] box-border bg-white border border-slate-200 rounded-md px-2.5 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all cursor-pointer"
                   required
                 >
                   <option value="">选择...</option>
@@ -1081,17 +1133,18 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
               </div>
 
               {/* 摘要 (选填，产值指派右侧) */}
-              <div className="space-y-2 flex-[1.8] min-w-[150px]">
-                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider h-5 flex items-center justify-between">
+              <div className="flex flex-col gap-[6px] flex-[1.8] min-w-[140px]">
+                <label className="text-xs font-bold leading-[20px] h-[20px] text-slate-500 tracking-wider flex items-center justify-between gap-2 whitespace-nowrap shrink-0">
                   <span>摘要</span>
-                  <span className="text-[9px] text-blue-600 font-bold bg-blue-50 border border-blue-200/60 px-1 py-0.5 rounded">选填</span>
+                  <span className="text-slate-400 font-normal leading-[20px]">选填</span>
                 </label>
                 <input
                   type="text"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-md px-3 py-2 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all placeholder:text-[#94a3b8] text-[13px] h-10"
-                  placeholder="矿山备注/摘要说明"
+                  className="w-full min-w-[120px] h-[36px] box-border bg-white border border-slate-200 rounded-md px-3 py-0 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 font-bold text-slate-800 transition-all placeholder:text-[#94a3b8]"
+                  placeholder="项目备注/摘要说明"
+                  title={description || '项目备注/摘要说明'}
                 />
               </div>
             </div>
@@ -1100,14 +1153,66 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
             {(() => {
               const currentRevenueFactor = selectedType ? refineTypeFactors[selectedType]?.customRevenueFactor : undefined;
               const currentValueFactor = selectedType ? refineTypeFactors[selectedType]?.customValueFactor : undefined;
+              const baseRevenueCap = Math.max(0, Math.round(Number(revenueCapacity) || 0));
+              const baseValueCap = Math.max(0, Math.round(Number(valueCapacity) || 0));
+
+              const maxAllowedRevRatio = Number(Math.max(0, 1 - (currentValueFactor ?? 0)).toFixed(4));
+              const maxAllowedValRatio = Number(Math.max(0, 1 - (currentRevenueFactor ?? 0)).toFixed(4));
+
+              // 计算对侧精确比例（若对侧由整数额度录入，消除 4 位小数四舍五入导致的 9999 尾差，使 10000+20000=30000 刚好等于 1）
+              const exactValRatio =
+                currentValueFactor === undefined
+                  ? 0
+                  : valueQuotaInput !== '' &&
+                    baseValueCap > 0 &&
+                    Number((Number(valueQuotaInput) / baseValueCap).toFixed(4)) === currentValueFactor
+                  ? Number(valueQuotaInput) / baseValueCap
+                  : currentValueFactor;
+
+              const exactRevRatio =
+                currentRevenueFactor === undefined
+                  ? 0
+                  : revenueQuotaInput !== '' &&
+                    baseRevenueCap > 0 &&
+                    Number((Number(revenueQuotaInput) / baseRevenueCap).toFixed(4)) === currentRevenueFactor
+                  ? Number(revenueQuotaInput) / baseRevenueCap
+                  : currentRevenueFactor;
+
+              const maxAllowedRevQuota = Math.min(
+                baseRevenueCap,
+                Math.max(
+                  Math.round(baseRevenueCap * maxAllowedRevRatio),
+                  Math.round(baseRevenueCap * Math.max(0, 1 - exactValRatio))
+                )
+              );
+              const maxAllowedValQuota = Math.min(
+                baseValueCap,
+                Math.max(
+                  Math.round(baseValueCap * maxAllowedValRatio),
+                  Math.round(baseValueCap * Math.max(0, 1 - exactRevRatio))
+                )
+              );
+
+              const usedRatio = Number(((currentRevenueFactor ?? 0) + (currentValueFactor ?? 0)).toFixed(4));
+              const remRatio = Number(Math.max(0, 1 - usedRatio).toFixed(4));
+              const formatPct = (r: number) => (r * 100).toFixed(2).replace(/\.?0+$/, '');
+              const revPctText = formatPct(currentRevenueFactor ?? 0);
+              const valPctText = formatPct(currentValueFactor ?? 0);
+              const usedPctText = formatPct(usedRatio);
+              const remPctText = formatPct(remRatio);
+              const isOverLimit = usedRatio > 1 + 1e-6;
+              const isFullLimit = !isOverLimit && remRatio <= 1e-6 && (currentRevenueFactor !== undefined || currentValueFactor !== undefined);
 
               const handleUpdateRefineFactor = (type: RefineType, key: 'customRevenueFactor' | 'customValueFactor', val: number | undefined) => {
-                let safeVal = val;
-                if (val !== undefined) {
-                  safeVal = Number(Math.max(0, Math.min(1, val)).toFixed(4));
-                }
                 setRefineTypeFactors(prev => {
                   const existing = prev[type] || {};
+                  const otherKey = key === 'customRevenueFactor' ? 'customValueFactor' : 'customRevenueFactor';
+                  const otherVal = existing[otherKey] ?? 0;
+                  const maxAllowed = Number(Math.max(0, 1 - otherVal).toFixed(4));
+                  let safeVal = val;
+                  if (val !== undefined) {
+                    safeVal = Number(Math.max(0, Math.min(maxAllowed, val)).toFixed(4));
+                  }
                   const updated = { ...existing, [key]: safeVal };
                   return {
                     ...prev,
@@ -1116,130 +1221,247 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                 });
               };
 
+              // 方式 A（收款）：输比例 -> 受 1 - 产值比例 约束 -> 算额度 = round(款初 × 比例)
+              const handleRevenueRatioChange = (type: RefineType, val: number | undefined) => {
+                if (val === undefined || isNaN(val)) {
+                  handleUpdateRefineFactor(type, 'customRevenueFactor', undefined);
+                  setRevenueQuotaInput('');
+                  return;
+                }
+                const roundedInput = Number(Math.max(0, val).toFixed(4));
+                const clamped = Math.max(0, Math.min(maxAllowedRevRatio, roundedInput));
+                if (roundedInput > maxAllowedRevRatio + 1e-6) {
+                  toast.warning(`收款比例 + 产值比例不能超过 1，收款比例已限制为剩余上限 ${formatPct(maxAllowedRevRatio)}%`, { id: 'ratio-sum-limit' });
+                }
+                const safeRatio = Number(clamped.toFixed(4));
+                handleUpdateRefineFactor(type, 'customRevenueFactor', safeRatio);
+                if (Math.abs(safeRatio - maxAllowedRevRatio) <= 1e-6 && currentValueFactor !== undefined) {
+                  setRevenueQuotaInput(String(maxAllowedRevQuota));
+                } else {
+                  setRevenueQuotaInput(String(Math.round(baseRevenueCap * safeRatio)));
+                }
+              };
+
+              // 方式 B（收款）：输额度 -> 受款初与剩余可分额度约束 -> 算比例 = clamp(额度 / 款初, 0, maxAllowedRevRatio)
+              const handleRevenueQuotaChange = (type: RefineType, rawText: string) => {
+                if (rawText.trim() === '') {
+                  setRevenueQuotaInput('');
+                  handleUpdateRefineFactor(type, 'customRevenueFactor', undefined);
+                  return;
+                }
+                const parsed = Math.round(Number(rawText));
+                if (isNaN(parsed)) return;
+                const nonNegativeQuota = Math.max(0, Math.min(baseRevenueCap, parsed));
+                if (nonNegativeQuota > maxAllowedRevQuota) {
+                  toast.warning(`收款比例 + 产值比例不能超过 1，收款额度已限制为剩余上限 ${formatMoney(maxAllowedRevQuota)}`, { id: 'ratio-sum-limit' });
+                  handleUpdateRefineFactor(type, 'customRevenueFactor', maxAllowedRevRatio);
+                  setRevenueQuotaInput(String(maxAllowedRevQuota));
+                  return;
+                }
+                const rawRatio = baseRevenueCap > 0 ? nonNegativeQuota / baseRevenueCap : 0;
+                const safeRatio = Number(Math.max(0, Math.min(maxAllowedRevRatio, rawRatio)).toFixed(4));
+                setRevenueQuotaInput(String(nonNegativeQuota));
+                handleUpdateRefineFactor(type, 'customRevenueFactor', safeRatio);
+              };
+
+              // 方式 A（产值）：输比例 -> 受 1 - 收款比例 约束 -> 算额度 = round(产初 × 比例)
+              const handleValueRatioChange = (type: RefineType, val: number | undefined) => {
+                if (val === undefined || isNaN(val)) {
+                  handleUpdateRefineFactor(type, 'customValueFactor', undefined);
+                  setValueQuotaInput('');
+                  return;
+                }
+                const roundedInput = Number(Math.max(0, val).toFixed(4));
+                const clamped = Math.max(0, Math.min(maxAllowedValRatio, roundedInput));
+                if (roundedInput > maxAllowedValRatio + 1e-6) {
+                  toast.warning(`收款比例 + 产值比例不能超过 1，产值比例已限制为剩余上限 ${formatPct(maxAllowedValRatio)}%`, { id: 'ratio-sum-limit' });
+                }
+                const safeRatio = Number(clamped.toFixed(4));
+                handleUpdateRefineFactor(type, 'customValueFactor', safeRatio);
+                if (Math.abs(safeRatio - maxAllowedValRatio) <= 1e-6 && currentRevenueFactor !== undefined) {
+                  setValueQuotaInput(String(maxAllowedValQuota));
+                } else {
+                  setValueQuotaInput(String(Math.round(baseValueCap * safeRatio)));
+                }
+              };
+
+              // 方式 B（产值）：输额度 -> 受产初与剩余可分额度约束 -> 算比例 = clamp(额度 / 产初, 0, maxAllowedValRatio)
+              const handleValueQuotaChange = (type: RefineType, rawText: string) => {
+                if (rawText.trim() === '') {
+                  setValueQuotaInput('');
+                  handleUpdateRefineFactor(type, 'customValueFactor', undefined);
+                  return;
+                }
+                const parsed = Math.round(Number(rawText));
+                if (isNaN(parsed)) return;
+                const nonNegativeQuota = Math.max(0, Math.min(baseValueCap, parsed));
+                if (nonNegativeQuota > maxAllowedValQuota) {
+                  toast.warning(`收款比例 + 产值比例不能超过 1，产值额度已限制为剩余上限 ${formatMoney(maxAllowedValQuota)}`, { id: 'ratio-sum-limit' });
+                  handleUpdateRefineFactor(type, 'customValueFactor', maxAllowedValRatio);
+                  setValueQuotaInput(String(maxAllowedValQuota));
+                  return;
+                }
+                const rawRatio = baseValueCap > 0 ? nonNegativeQuota / baseValueCap : 0;
+                const safeRatio = Number(Math.max(0, Math.min(maxAllowedValRatio, rawRatio)).toFixed(4));
+                setValueQuotaInput(String(nonNegativeQuota));
+                handleUpdateRefineFactor(type, 'customValueFactor', safeRatio);
+              };
+
               return selectedType ? (
-                <div className={`space-y-4 bg-slate-900/5 p-6 ${UI_TOKENS.RADIUS_PANEL} border border-slate-200/60 animate-in slide-in-from-bottom-3 duration-300 col-span-1 sm:col-span-2 lg:col-span-12`}>
-                  <div className="flex items-center justify-between border-b border-slate-200/80 pb-3">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-xs font-black text-slate-800">🎯 {selectedType} 专属核算配方</span>
-                      <span className="text-[9px] bg-blue-50 text-blue-600 border border-blue-200 px-1.5 py-0.5 rounded-full font-bold">精细化绑定</span>
+                <div className="space-y-3 bg-slate-50 p-4 md:p-5 rounded-xl border border-slate-200 col-span-1 sm:col-span-2 lg:col-span-12">
+                  {/* 顶栏：标题 + 已分配/剩余合计 */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="text-[13px] font-bold text-slate-800">专属核算配方 · {selectedType}</span>
+                      <span className="text-xs text-slate-500">收款比例 + 产值比例 ≤ 1；额度按款初／产初换算，只存比例。</span>
+                    </div>
+                    <div
+                      className={`text-xs font-medium px-2.5 py-1 rounded-md border ${
+                        isOverLimit
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : isFullLimit
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      已分配：收款 {revPctText}% + 产值 {valPctText}% = <span className="font-mono font-bold text-blue-600">{usedPctText}%</span>（剩余 <span className="font-mono font-bold">{remPctText}%</span>）
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
-                    {/* 收款配方系数 */}
-                    <div className="space-y-3 bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center justify-between">
-                        <span>核算配方系数 (收款)</span>
+                  {/* 收款、产值两行 */}
+                  <div className="bg-white rounded-lg border border-slate-200 divide-y divide-slate-100">
+                    {/* 收款行 */}
+                    <div className="p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[13px] font-semibold text-slate-800">收款</span>
+                        <span className={`text-xs px-2 py-0.5 rounded ${currentRevenueFactor !== undefined ? 'bg-blue-50 text-blue-600 font-medium' : 'bg-slate-100 text-slate-500'}`}>
+                          {currentRevenueFactor !== undefined ? '自定义' : '自动 (默认)'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4 flex-1">
+                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                          <label className="text-xs font-medium text-slate-600 shrink-0">比例</label>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxAllowedRevRatio}
+                            step="0.0001"
+                            value={currentRevenueFactor !== undefined ? currentRevenueFactor : ''}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const v = raw !== '' ? Number(raw) : undefined;
+                              handleRevenueRatioChange(selectedType, v !== undefined && !isNaN(v) ? v : undefined);
+                            }}
+                            className={`flex-1 min-w-0 min-h-9 bg-slate-50 border ${currentRevenueFactor !== undefined ? 'border-blue-500' : 'border-slate-200'} rounded-lg px-3 py-1.5 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 font-mono font-semibold text-slate-800 text-xs`}
+                            placeholder={`0 ～ ${maxAllowedRevRatio} (默认自动)`}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 flex-[1.5] min-w-[260px]">
+                          <label className="text-xs font-medium text-slate-600 shrink-0">额度</label>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxAllowedRevQuota}
+                            step="1"
+                            value={revenueQuotaInput}
+                            onChange={(e) => handleRevenueQuotaChange(selectedType, e.target.value)}
+                            className={`flex-1 min-w-[120px] min-h-9 bg-slate-50 border ${currentRevenueFactor !== undefined ? 'border-blue-500' : 'border-slate-200'} rounded-lg px-3 py-1.5 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 font-mono font-semibold text-slate-800 text-xs`}
+                            placeholder={baseRevenueCap > 0 ? `0 ～ ${formatMoney(maxAllowedRevQuota)}` : '0'}
+                          />
+                          <span className="text-xs text-slate-500 whitespace-nowrap">
+                            额度上限 = 款初 {formatMoney(baseRevenueCap)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end shrink-0">
                         {currentRevenueFactor === undefined ? (
-                          <span className="text-[9px] text-slate-400 font-bold bg-slate-100 px-1.5 py-0.5 rounded">自动 (默认)</span>
-                        ) : (
-                          <span className="text-[9px] text-blue-600 font-bold bg-blue-50 px-1.5 py-0.5 rounded border border-blue-100 animate-pulse">自定义协议</span>
-                        )}
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="number"
-                          min="0"
-                          max="1"
-                          step="0.01"
-                          value={currentRevenueFactor !== undefined ? currentRevenueFactor : ''}
-                          onChange={(e) => {
-                            const v = e.target.value ? Number(e.target.value) : undefined;
-                            handleUpdateRefineFactor(selectedType, 'customRevenueFactor', v);
-                          }}
-                          className={`w-full bg-slate-50/50 border ${currentRevenueFactor !== undefined ? 'border-blue-500 ring-4 ring-blue-500/5' : 'border-slate-200'} rounded-xl pl-4 pr-20 py-3 outline-none focus:ring-4 focus:ring-blue-500/10 font-bold text-slate-800 transition-all text-xs`}
-                          placeholder=""
-                        />
-                        {currentRevenueFactor === undefined ? (
-                          <button 
+                          <button
                             type="button"
-                            onClick={() => handleUpdateRefineFactor(selectedType, 'customRevenueFactor', 0.27)}
-                            className="absolute right-4 top-1/2 -translate-y-1/2 text-[9px] font-black text-slate-500 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 px-2 py-1 rounded transition-colors"
+                            onClick={() => handleRevenueRatioChange(selectedType, Math.min(0.27, maxAllowedRevRatio))}
+                            className="text-xs font-medium text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                           >
                             自定义
                           </button>
                         ) : (
-                          <button 
+                          <button
                             type="button"
-                            onClick={() => handleUpdateRefineFactor(selectedType, 'customRevenueFactor', undefined)}
-                            className="absolute right-4 top-1/2 -translate-y-1/2 text-[9px] font-black text-rose-500 hover:text-rose-700 bg-rose-50 px-2 py-1 rounded transition-colors"
+                            onClick={() => handleRevenueRatioChange(selectedType, undefined)}
+                            className="text-xs font-medium text-slate-600 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                           >
-                            重置
+                            重置收款
                           </button>
                         )}
                       </div>
-                      {currentRevenueFactor !== undefined && (
-                        <div className="mt-3 flex items-center space-x-3 bg-slate-50 p-3 rounded-xl border border-slate-100 animate-in fade-in duration-200">
-                          <input 
-                            type="range"
-                            min="0"
-                            max="1"
-                            step="0.01"
-                            value={currentRevenueFactor}
-                            onChange={(e) => handleUpdateRefineFactor(selectedType, 'customRevenueFactor', Number(e.target.value))}
-                            className="flex-1 accent-blue-600 h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer"
-                          />
-                          <span className="text-[10px] font-mono font-black text-blue-600 w-10 text-right">{(currentRevenueFactor * 100).toFixed(0)}%</span>
-                        </div>
-                      )}
                     </div>
 
-                    {/* 产值配方系数 */}
-                    <div className="space-y-3 bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm">
-                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center justify-between">
-                        <span>核算配方系数 (产值)</span>
+                    {/* 产值行 */}
+                    <div className="p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[13px] font-semibold text-slate-800">产值</span>
+                        <span className={`text-xs px-2 py-0.5 rounded ${currentValueFactor !== undefined ? 'bg-blue-50 text-blue-600 font-medium' : 'bg-slate-100 text-slate-500'}`}>
+                          {currentValueFactor !== undefined ? '自定义' : '自动 (默认)'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4 flex-1">
+                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                          <label className="text-xs font-medium text-slate-600 shrink-0">比例</label>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxAllowedValRatio}
+                            step="0.0001"
+                            value={currentValueFactor !== undefined ? currentValueFactor : ''}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const v = raw !== '' ? Number(raw) : undefined;
+                              handleValueRatioChange(selectedType, v !== undefined && !isNaN(v) ? v : undefined);
+                            }}
+                            className={`flex-1 min-w-0 min-h-9 bg-slate-50 border ${currentValueFactor !== undefined ? 'border-blue-500' : 'border-slate-200'} rounded-lg px-3 py-1.5 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 font-mono font-semibold text-slate-800 text-xs`}
+                            placeholder={`0 ～ ${maxAllowedValRatio} (默认自动)`}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 flex-[1.5] min-w-[260px]">
+                          <label className="text-xs font-medium text-slate-600 shrink-0">额度</label>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxAllowedValQuota}
+                            step="1"
+                            value={valueQuotaInput}
+                            onChange={(e) => handleValueQuotaChange(selectedType, e.target.value)}
+                            className={`flex-1 min-w-[120px] min-h-9 bg-slate-50 border ${currentValueFactor !== undefined ? 'border-blue-500' : 'border-slate-200'} rounded-lg px-3 py-1.5 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 font-mono font-semibold text-slate-800 text-xs`}
+                            placeholder={baseValueCap > 0 ? `0 ～ ${formatMoney(maxAllowedValQuota)}` : '0'}
+                          />
+                          <span className="text-xs text-slate-500 whitespace-nowrap">
+                            额度上限 = 产初 {formatMoney(baseValueCap)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end shrink-0">
                         {currentValueFactor === undefined ? (
-                          <span className="text-[9px] text-slate-400 font-bold bg-slate-100 px-1.5 py-0.5 rounded">自动 (默认)</span>
-                        ) : (
-                          <span className="text-[9px] text-emerald-600 font-bold bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-100 animate-pulse">自定义协议</span>
-                        )}
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="number"
-                          min="0"
-                          max="1"
-                          step="0.01"
-                          value={currentValueFactor !== undefined ? currentValueFactor : ''}
-                          onChange={(e) => {
-                            const v = e.target.value ? Number(e.target.value) : undefined;
-                            handleUpdateRefineFactor(selectedType, 'customValueFactor', v);
-                          }}
-                          className={`w-full bg-slate-50/50 border ${currentValueFactor !== undefined ? 'border-emerald-500 ring-4 ring-emerald-500/5' : 'border-slate-200'} rounded-xl pl-4 pr-20 py-3 outline-none focus:ring-4 focus:ring-emerald-500/10 font-bold text-slate-800 transition-all text-xs`}
-                          placeholder=""
-                        />
-                        {currentValueFactor === undefined ? (
-                          <button 
+                          <button
                             type="button"
-                            onClick={() => handleUpdateRefineFactor(selectedType, 'customValueFactor', 0.48)}
-                            className="absolute right-4 top-1/2 -translate-y-1/2 text-[9px] font-black text-slate-500 hover:text-emerald-600 bg-slate-100 hover:bg-emerald-50 px-2 py-1 rounded transition-colors"
+                            onClick={() => handleValueRatioChange(selectedType, Math.min(0.48, maxAllowedValRatio))}
+                            className="text-xs font-medium text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                           >
                             自定义
                           </button>
                         ) : (
-                          <button 
+                          <button
                             type="button"
-                            onClick={() => handleUpdateRefineFactor(selectedType, 'customValueFactor', undefined)}
-                            className="absolute right-4 top-1/2 -translate-y-1/2 text-[9px] font-black text-rose-500 hover:text-rose-700 bg-rose-50 px-2 py-1 rounded transition-colors"
+                            onClick={() => handleValueRatioChange(selectedType, undefined)}
+                            className="text-xs font-medium text-slate-600 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                           >
-                            重置
+                            重置产值
                           </button>
                         )}
                       </div>
-                      {currentValueFactor !== undefined && (
-                        <div className="mt-3 flex items-center space-x-3 bg-slate-50 p-3 rounded-xl border border-slate-100 animate-in fade-in duration-200">
-                          <input 
-                            type="range"
-                            min="0"
-                            max="1"
-                            step="0.01"
-                            value={currentValueFactor}
-                            onChange={(e) => handleUpdateRefineFactor(selectedType, 'customValueFactor', Number(e.target.value))}
-                            className="flex-1 accent-emerald-600 h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer"
-                          />
-                          <span className="text-[10px] font-mono font-black text-emerald-600 w-10 text-right">{(currentValueFactor * 100).toFixed(0)}%</span>
-                        </div>
-                      )}
                     </div>
                   </div>
                 </div>
@@ -1311,7 +1533,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
               </>
             ) : (
               <>
-                <span>{units.length === 0 ? '未检测到经营单元' : (isDepleted ? '该资源已满额录入' : (editingId ? '保存资源指令变更' : '注入提炼指令'))}</span>
+                <span>{units.length === 0 ? '未检测到经营单元' : (isDepleted ? '该资源已满额录入' : (editingId ? '保存资源指令变更' : '注入核算规则'))}</span>
                 {units.length > 0 && !isDepleted && <span className="text-xl">{editingId ? '💾' : '⚡'}</span>}
               </>
             )}
@@ -1319,21 +1541,20 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
         </form>
       </Card>
 
-      {/* 实时监控面板与汇总图表 */}
-      <Card className={`${UI_TOKENS.RADIUS_PANEL} p-12`}>
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-8 mb-12">
-           <div className="flex items-center space-x-4">
-             <h3 className="text-2xl font-black text-slate-900 tracking-tighter uppercase">{t('mining_resource', '矿山资源')}监控实时面板</h3>
-             <div className="flex items-center space-x-1 bg-slate-100 p-0.5 rounded-full border border-slate-200/80">
+      {/* 矿山列表与工具条 */}
+      <Card className={`${UI_TOKENS.RADIUS_PANEL} p-6 md:p-8`}>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-100">
+           <div className="flex items-center space-x-3">
+             <div className="flex items-center space-x-1 bg-slate-100 p-1 rounded-lg border border-slate-200/80">
                <button 
                  onClick={() => setViewMode('card')}
-                 className={`px-3 py-1 rounded-full text-[9px] font-black transition-all ${viewMode === 'card' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'}`}
+                 className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${viewMode === 'card' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'}`}
                >
                  网格卡片
                </button>
                <button 
                  onClick={() => setViewMode('list')}
-                 className={`px-3 py-1 rounded-full text-[9px] font-black transition-all ${viewMode === 'list' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'}`}
+                 className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${viewMode === 'list' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'}`}
                >
                  列表视图
                </button>
@@ -1342,13 +1563,13 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                onClick={exportToExcel}
                disabled={!canExport}
                title={getExportButtonTitle(canExport, '导出 Excel')}
-               className={`px-4 py-2 border rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center shadow-sm ${
+               className={`px-3.5 py-1.5 border rounded-lg text-xs font-semibold transition-all flex items-center shadow-2xs ${
                  !canExport
                    ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
-                   : 'bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100 cursor-pointer'
+                   : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 cursor-pointer'
                }`}
              >
-               <span className="mr-2">📥</span>
+               <span className="mr-1.5">📥</span>
                导出 Excel
              </button>
            </div>
@@ -1411,9 +1632,9 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                     </div>
                   )}
                   <div className="absolute top-4 right-4 flex space-x-2 opacity-0 group-hover:opacity-100 transition-opacity z-10">
-                  <button onClick={() => handleEdit(res)} title="修改此矿山资源的资源配置与指派参数" className="p-2 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-600 hover:text-white transition-all text-xs">编辑</button>
+                  <button onClick={() => handleEdit(res)} title="修改此项目资源的资源配置与指派参数" className="p-2 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-600 hover:text-white transition-all text-xs">编辑</button>
                   {isAdmin && (
-                    <button onClick={() => handleDelete(res.id)} title="永久移除此矿山资源（不可逆）" className="p-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-600 hover:text-white transition-all text-xs">移除</button>
+                    <button onClick={() => handleDelete(res.id)} title="永久移除此项目资源（不可逆）" className="p-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-600 hover:text-white transition-all text-xs">移除</button>
                   )}
                   </div>
                   <div className="mb-4">
@@ -1636,7 +1857,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                   <thead className="bg-slate-50 sticky top-0 z-10 border-b border-slate-200">
                     <tr>
                       <th className="p-2 font-bold text-slate-600 w-16">行号</th>
-                      <th className="p-2 font-bold text-slate-600 w-28">矿山编号</th>
+                      <th className="p-2 font-bold text-slate-600 w-28">项目编号</th>
                       <th className="p-2 font-bold text-slate-600 w-24">提炼类型</th>
                       <th className="p-2 font-bold text-slate-600 w-20">款初</th>
                       <th className="p-2 font-bold text-slate-600 w-20">产初</th>
@@ -1712,9 +1933,9 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
               <RefreshCw className="w-6 h-6 animate-spin" />
             </div>
             <div className="space-y-1.5">
-              <h3 className="text-base font-bold text-slate-800 tracking-tight">正在导入{t('mining_resource', '矿山资源')}，请勿关闭页面…</h3>
+              <h3 className="text-base font-bold text-slate-800 tracking-tight">正在导入{t('mining_resource', '项目资源')}，请勿关闭页面…</h3>
               <p className="text-xs text-slate-500 font-medium">
-                准备写入 <span className="font-mono font-bold text-blue-600">{importPersistCount}</span> 个{t('mining_resource', '矿山资源')} {persistSeconds > 0 && `(${persistSeconds}s)`}
+                准备写入 <span className="font-mono font-bold text-blue-600">{importPersistCount}</span> 个{t('mining_resource', '项目资源')} {persistSeconds > 0 && `(${persistSeconds}s)`}
               </p>
             </div>
             {/* Indeterminate progress bar */}
@@ -1726,7 +1947,7 @@ const ResourceManagement: React.FC<ResourceManagementProps> = ({
                 <p>仍在处理中，请勿关闭页面，可稍后刷新核对结果</p>
               </div>
             ) : (
-              <p className="text-[10px] text-slate-400">正在与服务器同步矿山主档，请稍候</p>
+              <p className="text-[10px] text-slate-400">正在与服务器同步项目主档，请稍候</p>
             )}
           </div>
         </div>

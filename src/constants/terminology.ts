@@ -36,7 +36,7 @@ export const TERM_USER_RANK = '职级';
 export const TERM_BUSINESS_UNIT = '经营单元';
 
 /** MiningResource.id — 全局矿山唯一标识 */
-export const TERM_MINING_ID = '矿山编号';
+export const TERM_MINING_ID = '项目编号';
 
 /**
  * ValueCreationLog.rankId — 历史字段名，实际存 **采集主体 User.id**（不是职级！）

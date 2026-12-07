@@ -6,8 +6,6 @@ import {
   fetchDistributionData,
   fetchWorkspaceData,
 } from '../src/api';
-import { computeCfoKuanMetrics } from '../src/utils/distributionCfoMath';
-import { calculateHistoricalNetValue } from '../src/utils/business';
 import { resolveLogBusinessMonth, getLocalMonthString } from '../src/utils/dateUtils';
 import { User, ValueCreationLog, MiningResource, Role } from '../types';
 
@@ -46,6 +44,10 @@ export interface DistributionRow {
   performancePoints?: number;
   bonusPoints?: number;
   dividendPoints?: number;
+  confirmedValueConfirmed?: number;
+  confirmedGoldConfirmed?: number;
+  baseValueConfirmed?: number;
+  baseValuePending?: number;
   confirmed?: {
     costPackage?: number;
     aCost?: number;
@@ -53,6 +55,7 @@ export interface DistributionRow {
     historyDebt?: number;
     currentSurplus?: number;
     theoreticalBonus?: number;
+    baseValue?: number;
   };
 }
 
@@ -60,6 +63,12 @@ export interface EvaluationExpertRow {
   userId: string;
   id?: string;
   name?: string;
+  monthlyIncome?: number;
+  monthlyIncomeLower?: number;
+  monthlyIncomeUpper?: number;
+  confirmedValueConfirmed?: number;
+  pendingValueConfirmed?: number;
+  monthlyCost?: number;
   monthlyEfficiency?: number;
   yearlyEfficiency?: number;
   contribution?: number;
@@ -141,6 +150,22 @@ function isConfirmedOrApproved(status?: string): boolean {
 
 function isPendingStatus(status?: string): boolean {
   return status === '待确权' || status === 'Pending';
+}
+
+function isRejectedStatus(status?: string): boolean {
+  return status === '驳回' || status === 'Rejected';
+}
+
+function resolveConsumptionPreset(cat?: string, role?: string): 'A' | 'B1' | 'B2' {
+  const c = String(cat || '');
+  const r = String(role || '');
+  if (c.includes('经管员') || r === 'operator' || r === Role.Operator) {
+    return 'B2';
+  }
+  if (c.includes('款专') || r === 'revenue_collector' || r === Role.RevenueCollector) {
+    return 'A';
+  }
+  return 'B1';
 }
 
 function isDynamicCostRecord(log: WorkspaceLog): boolean {
@@ -289,18 +314,13 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
             if (lid && seenIds.has(lid)) continue;
             if (lid) seenIds.add(lid);
 
-            // 确保历史流水具备真实 netValue（与桌面端 App.tsx / MyAccount.tsx 同轨）
-            let resolvedNet = logItem.netValue;
-            if (typeof resolvedNet !== 'number' || Number.isNaN(resolvedNet)) {
-              const calcNet = calculateHistoricalNetValue(
-                logItem as unknown as ValueCreationLog,
-                rawResources,
-                rawUsers
-              );
-              if (typeof calcNet === 'number' && !Number.isNaN(calcNet)) {
-                resolvedNet = calcNet;
-              }
-            }
+            // 生产账本已在服务端：直接使用接口下发的库存 netValue（缺省 0），禁止前端按系数重算
+            const resolvedNet =
+              typeof logItem.netValue === 'number' && !Number.isNaN(logItem.netValue)
+                ? logItem.netValue
+                : Number.isFinite(Number(logItem.netValue))
+                ? Number(logItem.netValue)
+                : 0;
             rawLogs.push({
               ...logItem,
               netValue: resolvedNet,
@@ -317,12 +337,12 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
 
       const selfLogs = rawLogs.filter((l) => {
         const cid = String(l.recordedCollectorId || '');
+        if (!cid || cid.startsWith('SYS_')) return false;
         return (
-          cid !== '' &&
-          (cid === mergedUser.id ||
-            cid === mergedUser.userId ||
-            cid === currentMe.id ||
-            cid === currentMe.userId)
+          cid === mergedUser.id ||
+          cid === mergedUser.userId ||
+          cid === currentMe.id ||
+          cid === currentMe.userId
         );
       });
 
@@ -334,7 +354,7 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
       });
 
       setMyLogs(selfLogs);
-      setWorkspaceReady(true);
+      setWorkspaceReady(Boolean(matchedWsUser || rawLogs.length > 0));
 
       // 待办数据源：若无真实 todos 则置空（绝不编造任务列表）
       const wsAny = wsRes as Record<string, unknown>;
@@ -396,9 +416,19 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
     const valueCreationList: WorkspaceLog[] = [];
     const costConsumptionList: WorkspaceLog[] = [];
 
+    const isConfirmedOnlyStatus = (status?: string) => {
+      const s = String(status ?? '').trim();
+      return s === '已确权' || s.toLowerCase() === 'confirmed';
+    };
+
     for (const log of myLogs) {
       const isCost = isDynamicCostRecord(log);
       const logMonth = resolveLogBusinessMonth(log as unknown as ValueCreationLog);
+      const confType = String(log.confirmationType || '').trim();
+      const isSystemFallback =
+        confType === '系统兜底确权' ||
+        confType === '统筹补足' ||
+        log.miningId === 'RESERVOIR';
 
       if (isCost) {
         costConsumptionList.push(log);
@@ -422,21 +452,26 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
         continue;
       }
 
-      // 产值类流水
-      if (isValueCategory(log.category)) {
-        valueCreationList.push(log);
+      if (isSystemFallback) {
+        continue;
+      }
 
-        // 严禁拿裸 amount 冒充 netValue
+      // 产值类流水（附录 I：现金轨仅已确权，虚拟轨仅待确权+联动确权；只加库存 netValue）
+      if (isValueCategory(log.category)) {
+        if (roleKind === 'value') {
+          valueCreationList.push(log);
+        }
+
         if (typeof log.netValue === 'number' && !Number.isNaN(log.netValue)) {
-          if (isConfirmedOrApproved(log.status)) {
+          if (isConfirmedOnlyStatus(log.status)) {
             if (logMonth === month) {
               effectiveMonthProductionPackage += log.netValue;
               cashValuePkg += log.netValue;
               hasCashValueNet = true;
             }
           } else if (
-            log.confirmationType === '联动确权' &&
-            isPendingStatus(log.status)
+            isPendingStatus(log.status) &&
+            (confType === '联动确权' || confType === '联动')
           ) {
             if (logMonth === month) {
               virtualValuePkg += log.netValue;
@@ -446,7 +481,7 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
         }
       }
 
-      // 收款类流水
+      // 收款类流水（附录 I：仅已确权，入库收款不进收款包；只加库存 netValue）
       if (isRevenueCategory(log.category)) {
         if (roleKind === 'revenue') {
           valueCreationList.push(log);
@@ -454,7 +489,7 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
         if (
           typeof log.netValue === 'number' &&
           !Number.isNaN(log.netValue) &&
-          isConfirmedOrApproved(log.status)
+          isConfirmedOnlyStatus(log.status)
         ) {
           if (logMonth === month) {
             effectiveMonthCollectionPackage += log.netValue;
@@ -465,115 +500,130 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
       }
     }
 
+    // 单月包优先读取服务端 GET /api/distribution 与 GET /api/evaluation 主数字
+    const serverCashValue =
+      typeof myDist?.confirmedValueConfirmed === 'number'
+        ? myDist.confirmedValueConfirmed
+        : roleKind === 'value'
+        ? (myDist?.baseValueConfirmed ??
+            myDist?.confirmed?.baseValue ??
+            myEval?.confirmedValueConfirmed ??
+            myEval?.monthlyIncomeLower)
+        : undefined;
+
+    const serverVirtualValue =
+      typeof myEval?.pendingValueConfirmed === 'number'
+        ? myEval.pendingValueConfirmed
+        : typeof myDist?.baseValuePending === 'number'
+        ? myDist.baseValuePending
+        : undefined;
+
+    const serverRevenue =
+      typeof myDist?.confirmedGoldConfirmed === 'number'
+        ? myDist.confirmedGoldConfirmed
+        : roleKind === 'revenue'
+        ? (myDist?.baseValueConfirmed ??
+            myDist?.confirmed?.baseValue ??
+            myEval?.monthlyIncomeLower ??
+            myEval?.monthlyIncome)
+        : undefined;
+
     return {
       cashValuePkg:
-        hasCashValueNet || workspaceReady ? cashValuePkg : undefined,
+        typeof serverCashValue === 'number' && Number.isFinite(serverCashValue)
+          ? Math.round(serverCashValue)
+          : hasCashValueNet || workspaceReady
+          ? cashValuePkg
+          : undefined,
       virtualValuePkg:
-        hasVirtualValueNet || workspaceReady ? virtualValuePkg : undefined,
-      revenuePkg: hasRevenueNet || workspaceReady ? revenuePkg : undefined,
+        typeof serverVirtualValue === 'number' && Number.isFinite(serverVirtualValue)
+          ? Math.round(serverVirtualValue)
+          : hasVirtualValueNet || workspaceReady
+          ? virtualValuePkg
+          : undefined,
+      revenuePkg:
+        typeof serverRevenue === 'number' && Number.isFinite(serverRevenue)
+          ? Math.round(serverRevenue)
+          : hasRevenueNet || workspaceReady
+          ? revenuePkg
+          : undefined,
       effectiveMonthCollectionPackage,
       effectiveMonthProductionPackage,
       fallbackAB1CostSum: hasAB1Cost ? fallbackAB1CostSum : undefined,
       valueCreationList,
       costConsumptionList,
     };
-  }, [myLogs, roleKind, month, workspaceReady]);
+  }, [myLogs, roleKind, month, workspaceReady, myDist, myEval]);
 
   // ==========================================
-  // 5. CFO 强覆写（附录 N.2.5，与桌面 MyAccount 同轨）
+  // 5. 核心账本余额：严格以服务端 GET /api/distribution & GET /api/evaluation 为准
   // ==========================================
-  const cfoMetrics = useMemo(() => {
-    if (!fullUser || !workspaceReady) return null;
-    try {
-      return computeCfoKuanMetrics({
-        currentUser: fullUser,
-        effectiveMonth: month,
-        collectionPackage: aggregatedMetrics.effectiveMonthCollectionPackage,
-        productionPackage: aggregatedMetrics.effectiveMonthProductionPackage,
-        logs: allWorkspaceLogs,
-        resources: wsResources,
-        users: wsUsers,
-      });
-    } catch {
-      return null;
-    }
-  }, [
-    fullUser,
-    workspaceReady,
-    month,
-    aggregatedMetrics.effectiveMonthCollectionPackage,
-    aggregatedMetrics.effectiveMonthProductionPackage,
-    allWorkspaceLogs,
-    wsResources,
-    wsUsers,
-  ]);
 
-  // 历史欠产包：以 CFO 强覆写为准；若算不出且无 distribution 字段则展示「—」（禁止默认 0 假装无欠产）
+  // 历史欠产包：严格读取服务端 distribution 返回字段，缺失时展示「—」
   const historyDebtVal = useMemo<number | undefined>(() => {
-    if (
-      cfoMetrics &&
-      typeof cfoMetrics.historyDebtSigned === 'number' &&
-      !Number.isNaN(cfoMetrics.historyDebtSigned)
-    ) {
-      return cfoMetrics.historyDebtSigned;
-    }
     if (myDist) {
-      if (typeof myDist.historyDebt === 'number') return myDist.historyDebt;
       if (typeof myDist.historyDebtConfirmed === 'number')
-        return myDist.historyDebtConfirmed;
+        return Math.round(myDist.historyDebtConfirmed);
       if (typeof myDist.confirmed?.historyDebt === 'number')
-        return myDist.confirmed.historyDebt;
+        return Math.round(myDist.confirmed.historyDebt);
+      if (typeof myDist.historyDebt === 'number')
+        return Math.round(myDist.historyDebt);
     }
     return undefined;
-  }, [cfoMetrics, myDist]);
+  }, [myDist]);
 
-  // 当前结余（款专）：以 CFO 强覆写 rawSurplus 为准；禁止盲信 API 错误结余
+  // 当前结余（款专）：严格读取服务端 distribution / evaluation 返回字段
   const currentBalanceVal = useMemo<number | undefined>(() => {
-    if (
-      cfoMetrics &&
-      typeof cfoMetrics.rawSurplus === 'number' &&
-      !Number.isNaN(cfoMetrics.rawSurplus)
-    ) {
-      return cfoMetrics.rawSurplus;
-    }
     if (myDist) {
-      if (typeof myDist.currentSurplus === 'number')
-        return myDist.currentSurplus;
       if (typeof myDist.currentSurplusConfirmed === 'number')
-        return myDist.currentSurplusConfirmed;
+        return Math.round(myDist.currentSurplusConfirmed);
       if (typeof myDist.confirmed?.currentSurplus === 'number')
-        return myDist.confirmed.currentSurplus;
+        return Math.round(myDist.confirmed.currentSurplus);
+      if (typeof myDist.currentSurplus === 'number')
+        return Math.round(myDist.currentSurplus);
+    }
+    if (typeof myEval?.contribution === 'number' && Number.isFinite(myEval.contribution)) {
+      return Math.round(myEval.contribution);
     }
     return undefined;
-  }, [cfoMetrics, myDist]);
+  }, [myDist, myEval]);
 
-  // 个人成本包：优先 costPackage 或 aCost+b1Cost 分轨（不单独拿基础包顶替）
+  // 个人成本包：优先服务端 distribution / evaluation 返回字段，缺失时回退已确权流水汇总
   const personalCostPkgVal = useMemo<number | undefined>(() => {
     if (myDist) {
-      if (typeof myDist.costPackage === 'number') return myDist.costPackage;
+      if (typeof myDist.costPackage === 'number') return Math.round(myDist.costPackage);
       if (typeof myDist.confirmed?.costPackage === 'number')
-        return myDist.confirmed.costPackage;
+        return Math.round(myDist.confirmed.costPackage);
       const aVal =
         myDist.aCost ?? myDist.aCostConfirmed ?? myDist.confirmed?.aCost;
       const b1Val =
         myDist.b1Cost ?? myDist.bCostConfirmed ?? myDist.confirmed?.b1Cost;
       if (typeof aVal === 'number' || typeof b1Val === 'number') {
-        return (Number(aVal) || 0) + (Number(b1Val) || 0);
+        return Math.round((Number(aVal) || 0) + (Number(b1Val) || 0));
       }
     }
-    if (cfoMetrics) {
-      const cfoAB1 = (Number(cfoMetrics.aCost) || 0) + (Number(cfoMetrics.b1Cost) || 0);
-      if (cfoAB1 > 0) return cfoAB1;
-      if (typeof cfoMetrics.costPackage === 'number') return Math.abs(cfoMetrics.costPackage);
+    if (typeof myEval?.monthlyCost === 'number' && Number.isFinite(myEval.monthlyCost)) {
+      return Math.round(myEval.monthlyCost);
     }
     return aggregatedMetrics.fallbackAB1CostSum;
-  }, [myDist, cfoMetrics, aggregatedMetrics.fallbackAB1CostSum]);
+  }, [myDist, myEval, aggregatedMetrics.fallbackAB1CostSum]);
 
   const handleQuickDeclare = () => {
+    const preset = resolveConsumptionPreset(
+      fullUser?.category || me?.category,
+      fullUser?.role || me?.role
+    );
+    try {
+      sessionStorage.setItem('shihe_consumption_preset', preset);
+    } catch {
+      // ignore storage errors
+    }
+    const targetHash = `#/dynamic-consumption?preset=${preset}`;
+    if (typeof window !== 'undefined') {
+      window.location.hash = targetHash;
+    }
     if (onNavigate) {
-      onNavigate('#/dynamic-consumption');
-    } else if (typeof window !== 'undefined') {
-      window.location.hash = '#/dynamic-consumption';
+      onNavigate(targetHash);
     }
   };
 
@@ -1281,7 +1331,7 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
                     <div>
                       <div className="ma-todo-title">{item.title}</div>
                       <div className="ma-todo-meta">
-                        矿山：{item.miningId} ｜ 计划产兑包：
+                        项目：{item.miningId} ｜ 计划产兑包：
                         <span className="ma-mono">{formatPoints(item.plannedPackage)}</span>
                       </div>
                     </div>
@@ -1302,7 +1352,9 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
               {activeTab === 'value' && (
                 <div className="ma-log-list">
                   {aggregatedMetrics.valueCreationList.length === 0 ? (
-                    <div className="ma-card ma-empty-inline">暂无产值流水记录</div>
+                    <div className="ma-card ma-empty-inline">
+                      {roleKind === 'revenue' ? '暂无收款流水记录' : '暂无产值流水记录'}
+                    </div>
                   ) : (
                     aggregatedMetrics.valueCreationList.map((log) => {
                       const confirmed = isConfirmedOrApproved(log.status);
@@ -1312,7 +1364,7 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
                         <div key={log.id} className="ma-log-row">
                           <div className="ma-log-left">
                             <div className="ma-log-Sys">
-                              <span className="ma-mono">{log.miningId || '无矿山编号'}</span>
+                              <span className="ma-mono">{log.miningId || '无项目编号'}</span>
                               <span
                                 className={`ma-status-tag ${
                                   confirmed ? 'ma-status-confirmed' : 'ma-status-pending'
@@ -1400,7 +1452,7 @@ export const MobileAccount: React.FC<MobileAccountProps> = ({ onNavigate }) => {
           className={`ma-tab-btn ${activeTab === 'value' ? 'active' : ''}`}
           onClick={() => setActiveTab('value')}
         >
-          产值流水
+          {roleKind === 'revenue' ? '收款流水' : '产值流水'}
         </button>
         <button
           type="button"

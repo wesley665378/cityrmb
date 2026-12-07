@@ -1,4 +1,21 @@
-import { ValueCreationLog, RefineType } from '../types';
+import { ValueCreationLog, RefineType, AuditStatus } from '../types';
+
+/**
+ * 判定消耗单状态是否属于已确权或已入库（含中英文枚举）
+ */
+export function isConfirmedOrApprovedDtcbStatus(status: unknown): boolean {
+  const normalized = String(status ?? '').trim();
+  const lower = normalized.toLowerCase();
+  return (
+    status === AuditStatus.Confirmed ||
+    status === AuditStatus.Approved ||
+    normalized === '已确权' ||
+    normalized === '入库' ||
+    normalized === '已入库' ||
+    lower === 'confirmed' ||
+    lower === 'approved'
+  );
+}
 
 /**
  * 判定单条流水是否属于动态消耗 (dtcb)
@@ -17,7 +34,11 @@ export function shouldPersistLogToDtcb(log?: ValueCreationLog | null): boolean {
   return cost > 0 || isNonEffective;
 }
 
+/**
+ * 先按 shouldPersistLogToDtcb 判定，再排除「已确权」「入库」「Confirmed」「Approved」。
+ * 该函数只用于识别不可放进工作区同步的消耗单，禁止把返回值写入 POST /api/workspace/sync 的 dtcb 字段。
+ */
 export function filterLogsForDtcbSync(logs: ValueCreationLog[]): ValueCreationLog[] {
   if (!logs || !Array.isArray(logs)) return [];
-  return logs.filter(shouldPersistLogToDtcb);
+  return logs.filter(log => shouldPersistLogToDtcb(log) && !isConfirmedOrApprovedDtcbStatus(log.status));
 }

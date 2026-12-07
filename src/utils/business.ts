@@ -2,16 +2,7 @@ import { User, Role, ValueCreationLog, MiningResource, RefineCategory, AuditStat
 import { isSystemAdmin } from './accessControl';
 import { TIER_COEFFICIENTS } from '../constants/coefficients';
 import { roundMoney } from './formatMoney';
-import { normalizeRefineTier, resolveLogRefineTier } from './consumptionHedge';
-import {
-  getInitialRevenueCapacity,
-  getInitialValueCapacity,
-  getCurrentRevenueCapacity,
-  getCurrentValueCapacity,
-  getCWeightRevenue,
-  getCWeightValue,
-  getB2WeightValue
-} from './miningCapacity';
+import { normalizeRefineTier } from './consumptionHedge';
  
 export interface DualTrackMiningContext {
   miningId: string;
@@ -74,7 +65,7 @@ export function calculateT1PlusRevenue(amount: number, isHighExpert: boolean, ti
   const rates = { T1: coeffs.Enterprise, T2: coeffs.Bidding, T3: coeffs.SafetyEval };
   const rate = rates[tier] || coeffs.SafetyEval;
   // REMOVED: TIER_COEFFICIENTS.BASE_LOSS
-  return amount * rate * cWeight;
+  return roundMoney(amount * rate * cWeight);
 }
 
 export function calculateT1PlusValue(amount: number, isHighExpert: boolean, tierInput: string, cWeight: number, b2Weight: number) {
@@ -83,72 +74,22 @@ export function calculateT1PlusValue(amount: number, isHighExpert: boolean, tier
   const rates = { T1: coeffs.Enterprise, T2: coeffs.Bidding, T3: coeffs.SafetyEval };
   const rate = rates[tier] || coeffs.SafetyEval;
   // REMOVED: TIER_COEFFICIENTS.BASE_LOSS
-  return amount * rate * cWeight * b2Weight;
+  return roundMoney(amount * rate * cWeight * b2Weight);
 }
 
-export const calculateHistoricalNetValue = (log: ValueCreationLog, resources: MiningResource[], managedUsers: User[]) => {
+/**
+ * 生产账本已在服务端：前端禁止再按职级系数或 0.933 重算净值，
+ * 若仍有旧调用点调用本函数，仅返回库存 netValue（缺省 0）。
+ */
+export const calculateHistoricalNetValue = (
+  log: ValueCreationLog,
+  _resources?: MiningResource[],
+  _managedUsers?: User[],
+): number => {
   if (!log) return 0;
-  const resource = (resources || []).find(r => r && r.id === log.miningId);
-  const collector = (managedUsers || []).find(u => u && (u.id === log.recordedCollectorId || u.userId === log.recordedCollectorId));
-  
-  if (!collector) return log.netValue || 0;
-
-  const isHighValueExpert = (collector.category || '').includes('高产专') || ((collector.secondaryRoles as string[]) || []).includes('高产专');
-  const isHighRevenueExpert = (collector.category || '').includes('高款专') || ((collector.secondaryRoles as string[]) || []).includes('高款专');
-  const isRevenueSpecialist = (collector.category || '').includes('款专') || ((collector.secondaryRoles as string[]) || []).includes('款专');
-
-  let factor = 0;
-  if (resource) {
-    if (log.category === RefineCategory.Value || (log.category as string) === 'Value' || (log.category as string) === '产值') {
-      if (resource.refineTypeFactors?.[log.type]?.customValueFactor !== undefined) {
-        factor = resource.refineTypeFactors[log.type]!.customValueFactor!;
-      } else if (resource.customValueFactor !== undefined) {
-        factor = resource.customValueFactor;
-      }
-    } else if (log.category === RefineCategory.Revenue || (log.category as string) === 'Revenue' || (log.category as string) === '收款') {
-      if (resource.refineTypeFactors?.[log.type]?.customRevenueFactor !== undefined) {
-        factor = resource.refineTypeFactors[log.type]!.customRevenueFactor!;
-      } else if (resource.customRevenueFactor !== undefined) {
-        factor = resource.customRevenueFactor;
-      }
-    }
-  }
-
-  if (factor === 0) {
-    const tier = resolveLogRefineTier(log);
-    if (log.category === RefineCategory.Value || (log.category as string) === 'Value' || (log.category as string) === '产值') {
-      // Use TIER_COEFFICIENTS here
-      const coeffs = isHighValueExpert ? TIER_COEFFICIENTS.VALUE_MANAGER : TIER_COEFFICIENTS.VALUE_CHAN;
-      if (tier === 'T1') factor = coeffs.Enterprise;
-      else if (tier === 'T2') factor = coeffs.Bidding;
-      else if (tier === 'T3') factor = coeffs.SafetyEval;
-      else factor = coeffs.SafetyEval;
-    } else {
-      const coeffs = isHighRevenueExpert ? TIER_COEFFICIENTS.REVENUE_HIGH : isRevenueSpecialist ? TIER_COEFFICIENTS.REVENUE_MID_INITIAL : TIER_COEFFICIENTS.REVENUE_HIGH;
-      if (tier === 'T1') factor = coeffs.Enterprise;
-      else if (tier === 'T2') factor = coeffs.Bidding;
-      else if (tier === 'T3') factor = coeffs.SafetyEval;
-      else factor = coeffs.SafetyEval;
-    }
-  }
-
-  const weight = log.cClassRatio || 1;
-  const b2Weight = (log.category === RefineCategory.Value || (log.category as string) === 'Value' || (log.category as string) === '产值') ? (log.b2ClassRatio || 1) : 1;
-  const baseAmount = calculateInjectedAmount(log); 
-  return baseAmount * weight * b2Weight * factor;
+  const stored = Number(log.netValue);
+  return Number.isFinite(stored) ? stored : 0;
 };
-
-import { calculateInjectedAmount, applyConsumptionHedgeToLogs, calculateHedgeCapacitiesAndWeights } from './consumptionHedge';
-
-export { applyConsumptionHedgeToLogs };
-export function recalibrateLogsForMiningId(
-  miningId: string, 
-  allLogs: ValueCreationLog[], 
-  resources: MiningResource[],
-  managedUsers: User[]
-): ValueCreationLog[] {
-  return applyConsumptionHedgeToLogs(miningId, allLogs, allLogs, resources, managedUsers);
-}
 
 
 export const getPurityInfo = (revenue: number, value: number, pendingValue: number, valueLimit: number) => {
@@ -165,49 +106,6 @@ export const getPurityInfo = (revenue: number, value: number, pendingValue: numb
     return { label: '无产值', color: 'text-slate-400', color500: 'text-slate-400', bg: 'bg-slate-100', icon: '⚪', isRed: false };
   }
   return { label: '平稳运营', color: 'text-blue-600', color500: 'text-blue-500', bg: 'bg-blue-100', icon: '🔵', isRed: false };
-};
-
-export const calculateConsumptionMirrorFields = (log: ValueCreationLog, resources: MiningResource[], allLogs: ValueCreationLog[]) => {
-  if (!log) {
-    return {
-      cWeightValue: '1.0000',
-      b2WeightValue: '—',
-      revLimitStr: '—',
-      valLimitCStr: '—',
-      valLimitB2Str: '—'
-    };
-  }
-
-  const res = (resources || []).find(r => r && r.id === log.miningId);
-  if (!res) {
-    return {
-      cWeightValue: '1.0000',
-      b2WeightValue: '—',
-      revLimitStr: '—',
-      valLimitCStr: '—',
-      valLimitB2Str: '—'
-    };
-  }
-  
-  const hedgeInfo = calculateHedgeCapacitiesAndWeights(res, allLogs || []);
-  const cw = hedgeInfo.cWeightRev;
-  const bw = hedgeInfo.b2Weight;
-
-  const isRevenue = (log.category === RefineCategory.Revenue || (log.category as string) === 'Revenue' || (log.category as string) === '收款');
-  const cWeightValue = cw < 1 ? cw.toFixed(4) : '1.0000';
-  const b2WeightValue = isRevenue ? '—' : (bw < 1 ? bw.toFixed(4) : '1.0000');
-
-  const revLimitStr = `${Math.round(hedgeInfo.revInitial).toLocaleString()} / ${Math.round(hedgeInfo.revCurrent).toLocaleString()}`;
-  const valLimitCStr = `${Math.round(hedgeInfo.valInitial).toLocaleString()} / ${Math.round(hedgeInfo.valCurrent).toLocaleString()}`;
-  const valLimitB2Str = `${Math.round(hedgeInfo.valInitial).toLocaleString()} / ${Math.round(hedgeInfo.valCurrent).toLocaleString()}`;
-
-  return {
-    cWeightValue,
-    b2WeightValue,
-    revLimitStr,
-    valLimitCStr,
-    valLimitB2Str
-  };
 };
 
 export enum PermissionCluster {
@@ -335,93 +233,3 @@ export function getUserSalaryByMonth(user: User, month: string): number {
   return sortedHistory[sortedHistory.length - 1].salary;
 }
 
-/**
- * @businessRule 经营单元本级 - 产值专项计提 (computeValueOutput5Incentive)
- * @口径 已确权产值；岗位仅初产专/中产专；高产专、经管员高产专不触发；amount×5%（中产专也是5%，不是6%）；不乘 C权、B2权
- */
-export function computeValueOutput5Incentive(
-  log: ValueCreationLog | any,
-  userOrUsers?: User | User[] | { category?: string } | null
-): number {
-  if (!log) return 0;
-  const isValue = log.category === RefineCategory.Value || log.category === 'Value' || (log.category as string) === '产值';
-  if (!isValue) return 0;
-
-  const isConfirmed = 
-    log.status === AuditStatus.Confirmed || 
-    log.status === AuditStatus.Approved || 
-    (log.status as string) === '已确权' || 
-    (log.status as string) === 'Confirmed' ||
-    (log.status as string) === 'Approved' ||
-    (log.status as string) === '入库';
-  if (!isConfirmed) return 0;
-
-  let collectorCategory = '';
-  if (Array.isArray(userOrUsers)) {
-    const u = userOrUsers.find(user => user.id === log.recordedCollectorId);
-    collectorCategory = u?.category || '';
-  } else if (userOrUsers && typeof userOrUsers === 'object') {
-    collectorCategory = (userOrUsers as any).category || '';
-  }
-
-  // 岗位仅初产专/中产专；高产专、经管员高产专不触发
-  if (collectorCategory !== '初产专' && collectorCategory !== '中产专') {
-    return 0;
-  }
-
-  const baseAmount = calculateInjectedAmount(log);
-  // amount × 5%（中产专也是5%，不是6%）；不乘 C权、B2权
-  return Math.round(baseAmount * 0.05);
-}
-
-/**
- * @businessRule 经营单元本级 - 收款专项计提 (computeCollection2Incentive)
- * @口径 附录 G.2：已确权收款；仅「初款专」「中款专」；高款专、经管员高款专、含「经管员」不触发；amount×2%；不乘 C权、B2权
- */
-export function computeCollection2Incentive(
-  log: ValueCreationLog | any,
-  userOrUsers?: User | User[] | { category?: string } | null
-): number {
-  if (!log) return 0;
-  const isRevenue = log.category === RefineCategory.Revenue || log.category === 'Revenue' || (log.category as string) === '收款';
-  if (!isRevenue) return 0;
-
-  const isConfirmed = 
-    log.status === AuditStatus.Confirmed || 
-    log.status === AuditStatus.Approved || 
-    (log.status as string) === '已确权' || 
-    (log.status as string) === 'Confirmed' ||
-    (log.status as string) === 'Approved' ||
-    (log.status as string) === '入库';
-  if (!isConfirmed) return 0;
-
-  let collectorCategory = '';
-  if (Array.isArray(userOrUsers)) {
-    const u = userOrUsers.find(user => user.id === log.recordedCollectorId);
-    collectorCategory = u?.category || '';
-  } else if (userOrUsers && typeof userOrUsers === 'object') {
-    collectorCategory = (userOrUsers as any).category || '';
-  }
-
-  // 岗位仅初款专/中款专；高款专、经管员高款专、含「经管员」不触发
-  if (collectorCategory !== '初款专' && collectorCategory !== '中款专') {
-    return 0;
-  }
-
-  const baseAmount = calculateInjectedAmount(log);
-  // amount × 2%；不乘 C权、B2权
-  return Math.round(baseAmount * 0.02);
-}
-
-/**
- * @businessRule 矿山专项对账服务
- */
-export const mineralReconcileService = {
-  computeLogIncentives(log: ValueCreationLog | any, userOrCategory?: User | string | null): { incentiveOutput5: number; incentiveCollection2: number } {
-    const user = typeof userOrCategory === 'string' ? ({ category: userOrCategory } as User) : (userOrCategory || undefined);
-    return {
-      incentiveOutput5: computeValueOutput5Incentive(log, user),
-      incentiveCollection2: computeCollection2Incentive(log, user)
-    };
-  }
-};

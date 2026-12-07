@@ -11,6 +11,7 @@ import {
 } from '../../types';
 import { Card, ProjectStatusBadge } from './UI';
 import { deriveProjectStatus } from '../utils/projectStatus';
+import { formatProjectStatusLabel } from '../utils/statusDisplay';
 import { calculateSingleResourceQuadrants } from '../utils/purification';
 import { calculateHistoricalNetValue } from '../utils/business';
 import { calculateHedgeCapacitiesAndWeights, calculateInjectedAmount, getRawInputAmount } from '../utils/consumptionHedge';
@@ -183,8 +184,8 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
 
     // Sheet 1: 矿山主档
     const profileData = [
-      { '属性': '矿山编号', '数值': resource.id },
-      { '属性': '状态/生命周期', '数值': projectStatusInfo.status },
+      { '属性': '项目编号', '数值': resource.id },
+      { '属性': '状态/生命周期', '数值': formatProjectStatusLabel(projectStatusInfo.status) },
       { '属性': '指派收款单元', '数值': resource.assignedToRevenue || resource.assignedTo || '—' },
       { '属性': '指派产值单元', '数值': resource.assignedToValue || resource.assignedTo || '—' },
       { '属性': '提炼类型', '数值': resource.types ? resource.types.join(' / ') : '—' },
@@ -208,7 +209,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
       { '属性': '产值轨_入库', '数值': Math.round(quadrants.value.mined) },
     ];
     const wsProfile = XLSX.utils.json_to_sheet(profileData);
-    XLSX.utils.book_append_sheet(wb, wsProfile, '1_矿山主档');
+    XLSX.utils.book_append_sheet(wb, wsProfile, '1_项目主档');
 
     // Sheet 2: 价值创造 jzcz
     const jzczExportData = jzczRows.map(l => {
@@ -275,7 +276,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
     const wsNbjy = XLSX.utils.json_to_sheet(nbjyExportData);
     XLSX.utils.book_append_sheet(wb, wsNbjy, '4_内部交易_nbjy');
 
-    exportWorkbook(wb, buildExcelFilename(`矿山全景台账_${resource.id}`));
+    exportWorkbook(wb, buildExcelFilename(`项目全景台账_${resource.id}`));
   };
 
   return (
@@ -288,7 +289,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="text-base font-black tracking-tight">矿山全景穿透档案</span>
+              <span className="text-base font-black tracking-tight">项目全景穿透档案</span>
               <span className="px-2.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-400/30 text-xs font-mono font-black">
                 {resource.id}
               </span>
@@ -304,7 +305,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
           <button
             onClick={handleExportExcel}
             disabled={!canExport}
-            title={getExportButtonTitle(canExport, '导出矿山全景台账 (.xlsx)')}
+            title={getExportButtonTitle(canExport, '导出项目全景台账 (.xlsx)')}
             className={`px-4 py-2 font-black text-xs rounded-xl shadow-md transition-all flex items-center gap-2 ${
               !canExport
                 ? 'bg-slate-700 text-slate-400 border border-slate-600 cursor-not-allowed opacity-60'
@@ -312,7 +313,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
             }`}
           >
             <span>📊</span>
-            <span>导出矿山全景台账 (.xlsx)</span>
+            <span>导出项目全景台账 (.xlsx)</span>
           </button>
           {onClose && (
             <button
@@ -363,7 +364,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
             <span className="w-7 h-7 bg-blue-50 text-blue-600 rounded-lg flex items-center justify-center text-xs font-black">
               1
             </span>
-            <h4 className="text-base font-black text-slate-900 tracking-tight">矿山主档与核心权指标</h4>
+            <h4 className="text-base font-black text-slate-900 tracking-tight">项目主档与核心权指标</h4>
           </div>
           <span className="text-[11px] font-mono text-slate-400 font-bold">
             编号：{resource.id}
@@ -374,7 +375,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
           <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100 space-y-1">
             <span className="text-[10px] font-bold text-slate-400 block">状态/生命周期</span>
-            <span className="font-black text-slate-800">{projectStatusInfo.status}</span>
+            <span className="font-black text-slate-800">{formatProjectStatusLabel(projectStatusInfo.status)}</span>
           </div>
           <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100 space-y-1">
             <span className="text-[10px] font-bold text-slate-400 block">指派收款单元</span>

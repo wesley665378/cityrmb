@@ -7,13 +7,12 @@ import { filterUsersByCenter, filterResourcesByCenter, filterLogsByCenter, filte
 import { isVirtualDeductionMiningId } from './src/utils/virtualDeduction';
 import { TERM_FILTERED_LOGS, TERM_AUDIT_LOGS } from './src/constants/terminology';
 import { useCityGuardianModal, CityGuardianModal } from './src/components/CityGuardianModal';
-import { User, Role, MiningResource, ValueCreationLog, AuditStatus, RefineCategory, RefineType, InternalTransaction, TransactionStatus, SystemOperationLog, CircuitBreaker, ResourceStatus, QuotaSnapshot, AcceptanceRecord, MeetingSample, JydyUnit, SystemConfig } from './types';
+import { User, Role, MiningResource, ValueCreationLog, AuditStatus, RefineCategory, RefineType, InternalTransaction, TransactionStatus, SystemOperationLog, CircuitBreaker, ProjectStatus, QuotaSnapshot, AcceptanceRecord, MeetingSample, JydyUnit, SystemConfig, MineralLinkageResponse } from './types';
 import { canonicalizeBusinessUnitLabel, resolveBusinessUnitName } from './src/utils/businessUnitName';
 import Dashboard from './views/Dashboard';
 import ValueCreation from './views/ValueCreation';
-import { calculateHistoricalNetValue, checkUserPermission } from './src/utils/business';
+import { checkUserPermission } from './src/utils/business';
 import { MENU_ITEMS } from './src/constants';
-import { applyConsumptionHedgeToLogs } from './src/utils/consumptionHedge';
 import { isDynamicCostLog } from './src/utils/costCategory';
 import { calculateAuditPendingCounts } from './src/utils/auditFilter';
 import Auditing from './views/Auditing';
@@ -51,7 +50,10 @@ import {
   changePasswordApi,
   getAuthToken,
   fetchJydyList,
-  syncJydyList
+  syncJydyList,
+  triggerMineralLinkage,
+  buildIdempotencyKey,
+  type RevokeConsumeResponse
 } from './src/api';
 import { useSessionMeta } from './src/hooks/useSessionMeta';
 import { useCircuitBreaker } from './src/hooks/useCircuitBreaker';
@@ -78,7 +80,7 @@ const INITIAL_MINING_RESOURCES: MiningResource[] = [
     minedRevenue: 0,
     minedValue: 0,
     assignedTo: '经营单元-001',
-    status: ResourceStatus.Exploring,
+    projectStatus: ProjectStatus.InProgress,
     pendingValue: 0,
     confirmedValue: 0,
     unconfirmedValue: 0,
@@ -121,6 +123,7 @@ const AppContent: React.FC = () => {
     return INITIAL_USERS;
   });
   const [meetingSamples, setMeetingSamples] = useState<MeetingSample[]>([]);
+  const [fhctzRecords, setFhctzRecords] = useState<any[]>([]);
   const [systemConfig, setSystemConfig] = useState<SystemConfig>({ exportEnabled: true });
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [isLegalOpen, setIsLegalOpen] = useState(false);
@@ -159,6 +162,7 @@ const AppContent: React.FC = () => {
       setMiningResources([]);
       setJydyUnits([]);
       setMeetingSamples([]);
+      setFhctzRecords([]);
 
       try {
         const [data, jydyData] = await Promise.all([
@@ -189,17 +193,14 @@ const AppContent: React.FC = () => {
           if (rawLogs.length > 0) {
             const backfilledLogs = rawLogs
               .filter((l: any) => l !== null && !l.deleted && l.deleted !== 1)
-              .map((l: any) => {
-                const recalculatedNetValue = calculateHistoricalNetValue(l, data.miningResources || [], data.managedUsers || []);
-                return {
-                  ...l,
-                  month: l.month || getLocalMonthString(l.timestamp),
-                  businessDate: l.businessDate || getLocalDateString(l.timestamp),
-                  rawAmount: l.rawAmount ?? l.amount ?? 0,
-                  dynamicCost: l.dynamicCost ?? 0,
-                  netValue: recalculatedNetValue !== 0 ? recalculatedNetValue : (l.netValue ?? 0)
-                };
-              });
+              .map((l: any) => ({
+                ...l,
+                month: l.month || getLocalMonthString(l.timestamp),
+                businessDate: l.businessDate || getLocalDateString(l.timestamp),
+                rawAmount: l.rawAmount ?? l.amount ?? 0,
+                dynamicCost: l.dynamicCost ?? 0,
+                netValue: l.netValue ?? 0
+              }));
             setLogs(backfilledLogs);
           }
           if (data.transactions && Array.isArray(data.transactions)) {
@@ -216,8 +217,8 @@ const AppContent: React.FC = () => {
               // 统一步骤：加载时即完成0.933提纯转换（注：已在入库时提纯，此处仅加载无需再次乘0.933）
               revenueCapacity: r.revenueCapacity,
               valueCapacity: r.valueCapacity,
-              incentiveOutput5: r.incentiveOutput5 ?? 0,
-              incentiveCollection2: r.incentiveCollection2 ?? 0,
+              incentiveOutput5: r.incentiveOutput5,
+              incentiveCollection2: r.incentiveCollection2,
               pendingValue: r.pendingValue ?? 0,
               confirmedValue: r.confirmedValue ?? 0,
               unconfirmedValue: r.unconfirmedValue ?? 0,
@@ -252,14 +253,18 @@ const AppContent: React.FC = () => {
           if (data.meetingSamples && Array.isArray(data.meetingSamples)) {
             setMeetingSamples(data.meetingSamples);
           }
+          const rawFhctz = data.fhctz ?? data.dividendPoolAdjustments;
+          if (Array.isArray(rawFhctz)) {
+            setFhctzRecords(rawFhctz);
+          }
           if (data.systemConfig) {
             setSystemConfig(data.systemConfig);
           }
           // 最后且关键：标记工作区已就绪
           setWorkspaceLoaded(true);
         } else {
-          // 如果没有数据，也要标记就绪以允许使用初始数据
-          setWorkspaceLoaded(true);
+          // GET /api/workspace 返回空响应时禁止自动 sync，保持 workspaceLoaded 为 false
+          setWorkspaceLoaded(false);
         }
       } catch (err) {
         console.error('无法从后端获取工作区数据:', err);
@@ -298,10 +303,13 @@ const AppContent: React.FC = () => {
   const [activeTab, setActiveTab] = useState('kanban');
   const [processingLogIds, setProcessingLogIds] = useState<Set<string>>(new Set());
   const [quotaSnapshots, setQuotaSnapshots] = useState<Record<string, QuotaSnapshot>>({});
+  const [linkageResultsByMiningId, setLinkageResultsByMiningId] = useState<Record<string, MineralLinkageResponse>>({});
   const [filterMonth, setFilterMonth] = useState<string>(() => getLocalMonthString());
 
   const lastSyncedFingerprintRef = React.useRef<string>('');
   const isAutoSyncPausedRef = React.useRef<boolean>(false);
+  const latestSystemLogsLenRef = React.useRef<number>(systemLogs.length);
+  latestSystemLogsLenRef.current = Math.max(latestSystemLogsLenRef.current, systemLogs.length);
 
   const setPauseAutoSync = React.useCallback((paused: boolean) => {
     isAutoSyncPausedRef.current = paused;
@@ -317,13 +325,15 @@ const AppContent: React.FC = () => {
     const currentSamples = overrides?.meetingSamples ?? meetingSamples;
     const currentRecords = overrides?.acceptanceRecords ?? acceptanceRecords;
 
+    const currentSystemLogsLen = overrides?.systemLogsLength ?? systemLogs.length;
+
     return [
       currentUsers.length, currentUsers[currentUsers.length - 1]?.id, currentUsers[currentUsers.length - 1]?.category,
       currentLogs.length, currentLogs[currentLogs.length - 1]?.id, currentLogs[currentLogs.length - 1]?.status, currentLogs[currentLogs.length - 1]?.dynamicCost,
       currentTxs.length, currentTxs[currentTxs.length - 1]?.id, currentTxs[currentTxs.length - 1]?.status,
       currentRes.length, currentRes[currentRes.length - 1]?.id, currentRes[currentRes.length - 1]?.version,
       currentCBs.length, currentCBs[currentCBs.length - 1]?.id, currentCBs[currentCBs.length - 1]?.status,
-      systemLogs.length,
+      currentSystemLogsLen,
       currentSamples.length,
       currentRecords.length,
       filterMonth
@@ -420,131 +430,81 @@ const AppContent: React.FC = () => {
   };
 
   /**
-   * 自动联动确权函数（过渡/仅本地嵌入式兜底使用；远程模式禁用此函数修改状态，写库以服务端 applyTimberLinkage 为准）
-   * 过滤口径严格与服务端一致：产值 (RefineCategory.Value) + 待确权 (AuditStatus.Pending) + confirmationType === '联动确权'
+   * 联动确权前端只发指令、不本地算额度/不本地改状态：
+   * 调用 POST /api/minerals/:miningId/linkage（自动带 JWT），仅合并服务端返回结果并缓存权威 meta。
    */
-  const performTimberLinkage = React.useCallback((currentLogs: ValueCreationLog[], currentResources: MiningResource[]): { updatedLogs: ValueCreationLog[], updatedResources: MiningResource[] } => {
-    let nextLogs = [...currentLogs];
-    let nextResources = [...currentResources];
-    let logsChanged = false;
-    let resourcesChanged = false;
+  const runMineralLinkage = React.useCallback(async (miningId: string): Promise<MineralLinkageResponse> => {
+    const cleanId = String(miningId || '').trim();
+    if (!cleanId) {
+      throw new Error('缺少项目编号，无法请求服务端联动');
+    }
 
-    // 1. Pre-group logs by miningId for fast lookup
-    const logsByMiningId = new Map<string, { index: number, log: ValueCreationLog }[]>();
-    nextLogs.forEach((log, index) => {
-      if (!logsByMiningId.has(log.miningId)) {
-        logsByMiningId.set(log.miningId, []);
-      }
-      logsByMiningId.get(log.miningId)!.push({ index, log });
-    });
+    const idempotencyKey = buildIdempotencyKey('mineral-linkage', cleanId, 'run');
+    const res = await triggerMineralLinkage(cleanId, { idempotencyKey });
+    const linkedLogs = Array.isArray(res?.linkedLogs) ? res.linkedLogs.filter(Boolean) : [];
+    const serverResource = res?.mineral || res?.resource || null;
 
-    // 2. Linkage logic (Pending Value -> Confirmed Value)
-    nextResources = nextResources.map(res => {
-      const capacityRemaining = res.revenueCapacity - res.confirmedValue;
-      const revenueBasedLimit = Math.max(0, roundMoney(res.confirmedRevenue - res.confirmedValue));
-      const actualAmountToConvert = capacityRemaining <= 0 ? 0 : Math.min(res.pendingValue, revenueBasedLimit);
-      
-      if (actualAmountToConvert > 0) {
-        let remainingToConvert = actualAmountToConvert;
-        let actualConvertedAmount = 0;
-
-        const miningLogs = logsByMiningId.get(res.id) || [];
-        // 过滤口径与后端严格一致：产值 + 待确权 + 联动确权（兼容历史自动确权）
-        const pendingLogs = miningLogs
-          .filter(item => 
-            item.log.category === RefineCategory.Value && 
-            item.log.status === AuditStatus.Pending &&
-            (item.log.confirmationType === '联动确权' || (item.log.confirmationType as any) === '自动确权')
-          )
-          .sort((a, b) => (a.log.timestamp || 0) - (b.log.timestamp || 0));
-
-        const newLogsToAdd: ValueCreationLog[] = [];
-
-        for (const item of pendingLogs) {
-          if (remainingToConvert <= 0.01) break;
-
-          const logAmount = item.log.amount || item.log.dynamicCost || 0;
-          if (logAmount <= 0) continue;
-
-          if (logAmount <= remainingToConvert + 0.01) {
-            nextLogs[item.index] = { ...item.log, status: AuditStatus.Confirmed, confirmedAt: Date.now(), confirmationType: '联动确权' };
-            remainingToConvert -= logAmount;
-            actualConvertedAmount += logAmount;
-            logsChanged = true;
-          } else {
-            const ratio = remainingToConvert / logAmount;
-            const confirmedLog: ValueCreationLog = {
-              ...item.log,
-              id: `M${(Date.now() % 100000000).toString().padStart(8, '0')}`,
-              amount: roundMoney(remainingToConvert),
-              dynamicCost: roundMoney(item.log.dynamicCost * ratio),
-              cClassCost: item.log.cClassCost ? roundMoney(item.log.cClassCost * ratio) : undefined,
-              netValue: roundMoney(item.log.netValue * ratio),
-              status: AuditStatus.Confirmed,
-              confirmedAt: Date.now(),
-              confirmationType: '联动确权'
-            };
-      
-            nextLogs[item.index] = {
-              ...item.log,
-              amount: roundMoney(logAmount - remainingToConvert),
-              dynamicCost: roundMoney(item.log.dynamicCost * (1 - ratio)),
-              cClassCost: item.log.cClassCost ? roundMoney(item.log.cClassCost * (1 - ratio)) : undefined,
-              netValue: roundMoney(item.log.netValue * (1 - ratio)),
-            };
-
-            newLogsToAdd.push(confirmedLog);
-            actualConvertedAmount += remainingToConvert;
-            remainingToConvert = 0;
-            logsChanged = true;
+    let expectedMergedLogs: ValueCreationLog[] | undefined;
+    if (linkedLogs.length > 0) {
+      const mergeLinked = (prevLogs: ValueCreationLog[]): ValueCreationLog[] => {
+        const linkedMap = new Map(linkedLogs.map(l => [l.id, l]));
+        const next = prevLogs.map(l => (l && linkedMap.has(l.id)) ? { ...l, ...linkedMap.get(l.id)! } : l).filter(Boolean);
+        const existingIds = new Set(next.map(l => l.id));
+        for (const ll of linkedLogs) {
+          if (ll && ll.id && !existingIds.has(ll.id)) {
+            next.push(ll);
+            existingIds.add(ll.id);
           }
         }
+        return next;
+      };
+      expectedMergedLogs = mergeLinked(logs);
+      setLogs(prevLogs => mergeLinked(prevLogs));
+    }
 
-        if (newLogsToAdd.length > 0) {
-          nextLogs.push(...newLogsToAdd);
-        }
-
-        if (actualConvertedAmount > 0) {
-          resourcesChanged = true;
-          const updatedRes = { ...res };
-          updatedRes.pendingValue = Math.max(0, roundMoney(updatedRes.pendingValue - actualConvertedAmount));
-          updatedRes.confirmedValue = roundMoney(updatedRes.confirmedValue + actualConvertedAmount);
-          updatedRes.unconfirmedValue = Math.max(0, roundMoney(updatedRes.valueCapacity - updatedRes.confirmedValue - updatedRes.pendingValue));
-          return updatedRes;
-        }
+    let expectedMergedResources: MiningResource[] | undefined;
+    if (serverResource && serverResource.id) {
+      const resourceWithMeta: MiningResource = res?.meta
+        ? { ...serverResource, linkageMeta: res.meta }
+        : serverResource;
+      expectedMergedResources = miningResources.map(r => (r && r.id === resourceWithMeta.id) ? resourceWithMeta : r);
+      setMiningResources(prev => prev.map(r => (r && r.id === resourceWithMeta.id) ? resourceWithMeta : r));
+      if (res?.snapshot) {
+        setQuotaSnapshots(prev => ({ ...prev, [resourceWithMeta.id]: res.snapshot! }));
       }
-      return res;
-    });
+    }
 
-    // 产能相关计算全部从浏览器移除，前端不再写矿山汇总
-    return { 
-      updatedLogs: logsChanged ? nextLogs : currentLogs, 
-      updatedResources: currentResources // 不再写矿山汇总
+    if (expectedMergedLogs || expectedMergedResources) {
+      updateLastSyncedFingerprint({
+        logs: expectedMergedLogs,
+        miningResources: expectedMergedResources,
+      });
+    }
+
+    const normalizedRes: MineralLinkageResponse = {
+      ...res,
+      miningId: res?.miningId || cleanId,
+      meta: res?.meta ? { ...res.meta, updatedAt: Date.now() } : res?.meta,
     };
-  }, []);
+    setLinkageResultsByMiningId(prev => ({
+      ...prev,
+      [cleanId]: normalizedRes,
+    }));
+
+    return normalizedRes;
+  }, [logs, miningResources, updateLastSyncedFingerprint]);
 
   const processLogsSubmission = React.useCallback((newLogs: ValueCreationLog[]) => {
-    setLogs(prevLogs => {
-      let nextLogs = [...prevLogs, ...newLogs];
-      const affectedMiningIds = Array.from(new Set(newLogs.map(l => l.miningId)));
-
-      affectedMiningIds.forEach(miningId => {
-        const dtcbLogs = nextLogs.filter(l => isDynamicCostLog(l));
-        const jzczLogs = nextLogs.filter(l => !isDynamicCostLog(l));
-        const reHedgedJzcz = applyConsumptionHedgeToLogs(miningId, jzczLogs, dtcbLogs, miningResources, managedUsers);
-        const reHedgedMap = new Map(reHedgedJzcz.map(l => [l.id, l]));
-        nextLogs = nextLogs.map(l => reHedgedMap.has(l.id) ? reHedgedMap.get(l.id)! : l);
-      });
-
-      return nextLogs;
-    });
-  }, [miningResources, managedUsers]);
+    // F-P0-1: 禁止前端对冲覆写已确权账本，提报仅追加新流水，对冲与重算权威在后端确权响应
+    setLogs(prevLogs => [...prevLogs, ...newLogs]);
+  }, []);
 
   const processAudit = React.useCallback(async (
     logId: string,
     status: AuditStatus,
     verifiedAmount?: number,
     auditNotes?: string,
+    idempotencyKey?: string,
   ) => {
     const oldLog = logs.find(l => l && l.id === logId);
     if (!oldLog) return;
@@ -553,17 +513,22 @@ const AppContent: React.FC = () => {
     setProcessingLogIds(prev => new Set(prev).add(logId));
 
     try {
-      // 2. 调用统一接口层确权
-      const extras = verifiedAmount != null || auditNotes ? { verifiedAmount, auditNotes } : undefined;
+      // 2. 调用统一接口层确权（透传稳定 Idempotency-Key；生产账务打 f:\hd\server）
+      const extras =
+        verifiedAmount != null || auditNotes || idempotencyKey
+          ? { verifiedAmount, auditNotes, idempotencyKey }
+          : undefined;
       const res = await putAuditLog(logId, status, extras);
       if (!res) {
         throw new Error('确权服务未返回有效数据');
       }
-      const { log: serverLog, resource, snapshot, linkedLogs = [], recalibratedLogs = [] } = res;
+      const { log: serverLog, snapshot, linkedLogs = [], recalibratedLogs = [] } = res;
+      const serverResource = res.resource || res.mineral;
       const targetLog = serverLog ? { ...oldLog, ...serverLog } : { ...oldLog, status, confirmedAt: Date.now() };
+      const hasRecalibrated = Array.isArray(recalibratedLogs) && recalibratedLogs.length > 0;
 
-      // 3. 更新界面数据 (确权响应驱动，服务端权威合并)
-      setLogs(prevLogs => {
+      // 3. 更新界面数据 (仅合并后端权威响应，禁止浏览器本地对冲改写已确权流水再 sync)
+      const mergeAuditLogs = (prevLogs: ValueCreationLog[]): ValueCreationLog[] => {
         let updatedLogs = prevLogs.map(l => (l && l.id === logId) ? targetLog : l).filter(Boolean);
 
         // 合并服务端联动确权产出的关联日志
@@ -580,44 +545,88 @@ const AppContent: React.FC = () => {
           }
         }
 
-        // 合并服务端重算产出的对冲日志
-        if (recalibratedLogs && Array.isArray(recalibratedLogs) && recalibratedLogs.length > 0) {
+        // 仅当服务端显式返回 recalibratedLogs 时合并；缺失时绝不调用前端对冲改写已确权账本
+        if (hasRecalibrated) {
           const validRecal = recalibratedLogs.filter(Boolean);
           const recalMap = new Map(validRecal.map(l => [l.id, l]));
           updatedLogs = updatedLogs.map(l => (l && recalMap.has(l.id)) ? { ...l, ...recalMap.get(l.id)! } : l);
-        } else if (targetLog && targetLog.miningId && !isVirtualDeductionMiningId(targetLog.miningId) && targetLog.miningId !== '统筹池') {
-          // 前端对冲补算: 使用 applyConsumptionHedgeToLogs 传入完整的 jzcz 和 dtcb
-          const currentResources = [...miningResources.map(r => (resource && r && r.id === resource.id) ? resource : r)];
-          const dtcbLogs = updatedLogs.filter(l => l && isDynamicCostLog(l));
-          const jzczLogs = updatedLogs.filter(l => l && !isDynamicCostLog(l));
-          const reHedgedJzcz = applyConsumptionHedgeToLogs(
-            targetLog.miningId, 
-            jzczLogs, 
-            dtcbLogs, 
-            currentResources, 
-            managedUsers
-          );
-          if (reHedgedJzcz && Array.isArray(reHedgedJzcz)) {
-            const reHedgedMap = new Map(reHedgedJzcz.filter(Boolean).map(l => [l.id, l]));
-            updatedLogs = updatedLogs.map(l => (l && reHedgedMap.has(l.id)) ? { ...l, ...reHedgedMap.get(l.id)! } : l);
-          }
         }
 
         return updatedLogs.filter(Boolean);
+      };
+
+      const expectedMergedLogs = mergeAuditLogs(logs);
+      setLogs(prevLogs => mergeAuditLogs(prevLogs));
+
+      let expectedMergedResources: MiningResource[] | undefined;
+      if (serverResource && serverResource.id) {
+        expectedMergedResources = miningResources.map(r => (r && r.id === serverResource.id) ? serverResource : r);
+        setMiningResources(prevResources => prevResources.map(r => (r && r.id === serverResource.id) ? serverResource : r));
+        if (snapshot) {
+          setQuotaSnapshots(prev => ({ ...prev, [serverResource.id]: snapshot }));
+        }
+      }
+
+      const auditLinkageMeta = res.meta || res.linkageMeta || serverResource?.linkageMeta;
+      const auditMiningId = serverResource?.id || targetLog?.miningId;
+      if (auditMiningId && (auditLinkageMeta || res.skipReason !== undefined || res.linkedCount !== undefined)) {
+        setLinkageResultsByMiningId(prev => ({
+          ...prev,
+          [auditMiningId]: {
+            miningId: auditMiningId,
+            linkedCount: res.linkedCount ?? (Array.isArray(linkedLogs) ? linkedLogs.length : undefined),
+            skipReason: res.skipReason ?? auditLinkageMeta?.skipReason ?? null,
+            meta: auditLinkageMeta ? { ...auditLinkageMeta, updatedAt: Date.now() } : undefined,
+            linkedLogs,
+            mineral: serverResource || null,
+          },
+        }));
+      }
+
+      const nextSystemLogsLength = Math.min(500, systemLogs.length + 1);
+
+      // 确权由权威接口落库，同步更新本地指纹（含紧随其后的本地操作日志增量）避免防抖 auto-sync 把本地快照反推覆写后端
+      updateLastSyncedFingerprint({
+        logs: expectedMergedLogs,
+        miningResources: expectedMergedResources,
+        systemLogsLength: nextSystemLogsLength,
       });
 
-      if (resource && resource.id) {
-        setMiningResources(prevResources => prevResources.map(r => (r && r.id === resource.id) ? resource : r));
-        if (snapshot) {
-          setQuotaSnapshots(prev => ({ ...prev, [resource.id]: snapshot }));
+      // 若响应缺少 recalibratedLogs 且为非虚拟项目确权，触发只读拉数核对服务端最新账本（禁止本地私自改账）
+      if (
+        status === AuditStatus.Confirmed &&
+        !hasRecalibrated &&
+        targetLog &&
+        targetLog.miningId &&
+        !isVirtualDeductionMiningId(targetLog.miningId) &&
+        targetLog.miningId !== '统筹池'
+      ) {
+        try {
+          const fresh = await fetchWorkspaceData();
+          if (fresh) {
+            const combinedLogs = fresh.logs || fresh.dtcb ? [...(fresh.logs || []), ...(fresh.dtcb || [])] : undefined;
+            const calibratedRes = fresh.miningResources ? calibrateMiningResources(fresh.miningResources) : undefined;
+            if (combinedLogs) setLogs(combinedLogs);
+            if (calibratedRes) setMiningResources(calibratedRes);
+            updateLastSyncedFingerprint({
+              logs: combinedLogs,
+              miningResources: calibratedRes,
+              systemLogsLength: nextSystemLogsLength,
+            });
+          }
+        } catch (refreshErr) {
+          console.warn('确权后只读拉取工作区失败:', refreshErr);
+          toast.info('确权已落库，请刷新页面核对最新对冲与余额结果');
         }
       }
 
       addSystemLog('价值确权', `将流水 ${logId} 的状态更新为 ${status} (后端执行${linkedLogs && linkedLogs.length > 0 ? `，联动确权 ${linkedLogs.length} 条记录` : ''})`);
       toast.success('确权成功');
+      return true;
     } catch (err: any) {
       console.error('Audit failed:', err);
       toastApiError(err, '确权操作失败');
+      return false;
     } finally {
       // 4. 清除正在处理的标记
       setProcessingLogIds(prev => {
@@ -626,7 +635,72 @@ const AppContent: React.FC = () => {
         return next;
       });
     }
-  }, [logs, miningResources, managedUsers, addSystemLog]);
+  }, [logs, miningResources, systemLogs.length, addSystemLog, updateLastSyncedFingerprint]);
+
+  // 撤销消耗确权后仅以服务端回传结果为准同步界面状态（前端禁止做冲销计算）
+  const handleRevokeConsumeSuccess = React.useCallback((res: RevokeConsumeResponse, revokeReason: string, fallbackBillId?: string) => {
+    const serverLog = res?.log ?? null;
+    const serverResource = res?.mineral || res?.resource || null;
+    const serverSnapshot = res?.quota || res?.snapshot || null;
+    const recalibratedLogs = Array.isArray(res?.recalibratedLogs) ? res.recalibratedLogs.filter(Boolean) : [];
+    const targetLogId = String(serverLog?.id ?? fallbackBillId ?? '').trim();
+
+    const mergeLogRow = (prev: ValueCreationLog, incoming: ValueCreationLog): ValueCreationLog => {
+      const merged: ValueCreationLog = { ...prev, ...incoming };
+      const rawStatus = String(merged.status ?? '').trim();
+      if (rawStatus === 'Pending' || rawStatus === '待确权') {
+        merged.status = AuditStatus.Pending;
+      }
+      if (
+        merged.status === AuditStatus.Pending &&
+        (incoming.confirmedAt == null || (incoming.confirmedAt as unknown) === '' || (incoming.confirmedAt as unknown) === 0)
+      ) {
+        merged.confirmedAt = undefined;
+      }
+      return merged;
+    };
+
+    const mergeRevokeLogs = (prevLogs: ValueCreationLog[]): ValueCreationLog[] => {
+      let updated = prevLogs.filter(Boolean);
+      if (serverLog && serverLog.id) {
+        updated = updated.map(l => (l.id === serverLog.id ? mergeLogRow(l, serverLog) : l));
+      } else if (targetLogId) {
+        updated = updated.map(l =>
+          l.id === targetLogId ? { ...l, status: AuditStatus.Pending, confirmedAt: undefined } : l
+        );
+      }
+      if (recalibratedLogs.length > 0) {
+        const recalMap = new Map(recalibratedLogs.map(l => [l.id, l]));
+        updated = updated.map(l => (recalMap.has(l.id) ? mergeLogRow(l, recalMap.get(l.id)!) : l));
+      }
+      return updated;
+    };
+
+    const expectedMergedLogs = mergeRevokeLogs(logs);
+    setLogs(prevLogs => mergeRevokeLogs(prevLogs));
+
+    let expectedMergedResources: MiningResource[] | undefined;
+    if (serverResource && serverResource.id) {
+      expectedMergedResources = miningResources.map(r => (r && r.id === serverResource.id) ? serverResource : r);
+      setMiningResources(prev => prev.map(r => (r && r.id === serverResource.id) ? serverResource : r));
+    }
+
+    const snapshotMiningId = String(serverResource?.id ?? serverLog?.miningId ?? res?.affectedMiningId ?? '').trim();
+    if (serverSnapshot && snapshotMiningId) {
+      setQuotaSnapshots(prev => ({ ...prev, [snapshotMiningId]: serverSnapshot }));
+    }
+
+    const nextSystemLogsLen = Math.min(500, systemLogs.length + 1);
+    latestSystemLogsLenRef.current = nextSystemLogsLen;
+    updateLastSyncedFingerprint({
+      logs: expectedMergedLogs,
+      miningResources: expectedMergedResources,
+      systemLogsLength: nextSystemLogsLen,
+    });
+
+    const displayId = targetLogId ? (targetLogId.startsWith('#') ? targetLogId : `#${targetLogId}`) : '#—';
+    addSystemLog('撤销消耗确权', `撤销单据 ${displayId} 的消耗确权状态并冲销关联积分包与权重，原因：${revokeReason}`);
+  }, [logs, miningResources, systemLogs.length, addSystemLog, updateLastSyncedFingerprint]);
 
   const onSystemAdjustment = React.useCallback((log: ValueCreationLog, details: string) => {
     processLogsSubmission([log]);
@@ -647,12 +721,18 @@ const AppContent: React.FC = () => {
 
   const onConsumptionSubmit = React.useCallback((newLog: ValueCreationLog | ValueCreationLog[]) => {
     const logsArray = Array.isArray(newLog) ? newLog : [newLog];
+    const expectedLogs = [...logs, ...logsArray];
+    // 新消耗单已通过 POST /api/dtcb 独立落库，先同步指纹避免 500ms 后误触发冗余 workspace/sync
+    updateLastSyncedFingerprint({
+      logs: expectedLogs,
+      systemLogsLength: Math.min(500, systemLogs.length + logsArray.length),
+    });
     processLogsSubmission(logsArray);
     logsArray.forEach(log => {
       const isHedge = log.status === AuditStatus.Confirmed && isDynamicCostLog(log) && log.costCategory === 'C';
       addSystemLog('成本消耗', `提交了 ${log.dynamicCost} 积分 of ${log.costCategory} 成本消耗${isHedge ? ' (并触发动态对冲)' : ''}`);
     });
-  }, [processLogsSubmission, addSystemLog]);
+  }, [logs, systemLogs.length, updateLastSyncedFingerprint, processLogsSubmission, addSystemLog]);
 
   const onSubmitTransaction = React.useCallback(async (txOrTxs: InternalTransaction | InternalTransaction[], updatedResources?: MiningResource[]) => {
     const txList = Array.isArray(txOrTxs) ? txOrTxs : [txOrTxs];
@@ -782,14 +862,14 @@ const AppContent: React.FC = () => {
     if (!newResources || newResources.length === 0) return;
     const merged = mergeMiningResources(miningResources, newResources);
     if (merged.length === 0) {
-      toast.error('本地矿山列表为空，拒绝同步');
+      toast.error('本地项目列表为空，拒绝同步');
       return;
     }
     setMiningResources(merged);
     try {
       await persistWorkspaceWithOverrides({ miningResources: merged });
       const idSample = newResources.map(r => r.id).slice(0, 5).join(', ');
-      addSystemLog('资源管理', `批量导入了 ${newResources.length} 个矿山资源: ${idSample}${newResources.length > 5 ? ' 等' : ''}`);
+      addSystemLog('资源管理', `批量导入了 ${newResources.length} 个项目资源: ${idSample}${newResources.length > 5 ? ' 等' : ''}`);
     } catch (err: any) {
       toastApiError(err, '批量新增资源同步失败');
       throw err;
@@ -799,13 +879,13 @@ const AppContent: React.FC = () => {
   const onAddResource = React.useCallback(async (res: MiningResource) => {
     const nextRes = mergeMiningResources(miningResources, [res]);
     if (nextRes.length === 0) {
-      toast.error('本地矿山列表为空，拒绝同步');
+      toast.error('本地项目列表为空，拒绝同步');
       return;
     }
     setMiningResources(nextRes);
     try {
       await persistWorkspaceWithOverrides({ miningResources: nextRes }, { successMessage: '新增资源成功' });
-      addSystemLog('资源管理', `新增了矿山资源 ${res.id}`);
+      addSystemLog('资源管理', `新增了项目资源 ${res.id}`);
     } catch (err: any) {
       toastApiError(err, '新增资源同步失败');
       throw err;
@@ -817,9 +897,9 @@ const AppContent: React.FC = () => {
       await updateResource(res.id, res);
       setMiningResources(prev => prev.map(r => r.id === res.id ? res : r));
       toast.success('更新资源成功');
-      addSystemLog('资源管理', `更新了矿山资源 ${res.id}`);
+      addSystemLog('资源管理', `更新了项目资源 ${res.id}`);
     } catch (err: any) {
-      toastApiError(err, '更新矿山资源失败');
+      toastApiError(err, '更新项目资源失败');
       throw err;
     }
   }, [addSystemLog]);
@@ -829,10 +909,10 @@ const AppContent: React.FC = () => {
       await deleteMiningResource(id);
       setMiningResources(prev => prev.filter(r => r.id !== id));
       toast.success('删除资源成功');
-      addSystemLog('资源管理', `删除了矿山资源 ${id}`);
+      addSystemLog('资源管理', `删除了项目资源 ${id}`);
       return true;
     } catch (err: any) {
-      toastApiError(err, '删除矿山资源失败');
+      toastApiError(err, '删除项目资源失败');
       return false;
     }
   }, [addSystemLog]);
@@ -883,13 +963,23 @@ const AppContent: React.FC = () => {
     addSystemLog('用户管理', `同步了 ${newUsers.length} 位用户信息`);
   }, [currentUser, addSystemLog]);
 
-  const onUpdatePassword = React.useCallback(async (userId: string, newPassword: string, oldPassword?: string): Promise<boolean> => {
+  const onUpdatePassword = React.useCallback(async (
+    userId: string,
+    newPassword: string,
+    oldPassword?: string,
+    isAdminReset?: boolean,
+  ): Promise<boolean> => {
     try {
-      await changePasswordApi(userId, newPassword, oldPassword);
-      addSystemLog('安全设置', `用户 ${userId} 成功修改了密码`);
+      const targetIsSelf = !isAdminReset || (currentUser != null && currentUser.id === userId);
+      // 改本人密码默认使用 Token 用户（不透传任意表单 userId）；管理员改他人显式走 isAdminReset 并依赖后端鉴权
+      await changePasswordApi(userId, newPassword, oldPassword, {
+        isAdminReset: !targetIsSelf,
+      });
+      const logTargetId = targetIsSelf ? (currentUser?.id || userId) : userId;
+      addSystemLog('安全设置', `用户 ${logTargetId} 成功修改了密码`);
       
       // 更新当前用户状态，避免再次弹出改密弹窗
-      if (currentUser && currentUser.id === userId) {
+      if (currentUser && targetIsSelf) {
         setCurrentUser(prev => prev ? { ...prev, mustChangePassword: false, isFirstLogin: false } : null);
       }
       
@@ -926,21 +1016,7 @@ const AppContent: React.FC = () => {
     addSystemLog('系统维护', '清空了所有测试数据并重置资源状态');
   }, [addSystemLog]);
 
-  useEffect(() => {
-    // 远程模式（VITE_USE_LOCAL_AUTH !== 'true'）：禁止自动改 logs / miningResources
-    // 仅本地嵌入式（VITE_USE_LOCAL_AUTH === 'true'）可保留前端联动兜底；远程不得本地改 status/confirmationType
-    if (import.meta.env.VITE_USE_LOCAL_AUTH === 'true') {
-      const { updatedLogs, updatedResources } = performTimberLinkage(logs, miningResources);
-      
-      if (updatedLogs !== logs) {
-        setLogs(updatedLogs);
-      }
-      
-      if (updatedResources !== miningResources) {
-        setMiningResources(updatedResources);
-      }
-    }
-  }, [logs, miningResources, performTimberLinkage]);
+  // 联动确权唯一写库权威为服务端；前端不再保留任何自动改 status/confirmationType 的本地联动副作用。
 
   // 2. 数据处理与初始加载 (仅本地单机模式读取/初始化 localStorage)
   useEffect(() => {
@@ -1227,90 +1303,62 @@ const AppContent: React.FC = () => {
 
   const { t } = useTerms();
 
-  const MODULE_META: Record<string, { title: string; subtitle: string; icon: string; badge?: string }> = useMemo(() => ({
+  const MODULE_META: Record<string, { title: string; icon: string }> = useMemo(() => ({
     kanban: {
       title: t('business_dashboard', '经营看板'),
-      subtitle: `六元${t('production_value', '价值')}循环 · 全景经营驾驶舱`,
-      icon: '📊',
-      badge: '核心中枢'
+      icon: '📊'
     },
     resources: {
-      title: t('mining_resource', '矿山资源'),
-      subtitle: `${t('mining_resource', '矿山资源')}库 · 资产与产能配置`,
-      icon: '🗺️',
-      badge: '资产管理'
+      title: '项目资源',
+      icon: '🗺️'
     },
     creation: {
       title: t('value_creation', '价值创造'),
-      subtitle: `${t('value_creation', '价值创造')}申报 · ${t('production_value', '价值')}与收益提炼`,
-      icon: '💎',
-      badge: '源头提炼'
+      icon: '💎'
     },
     consumption: {
       title: t('dynamic_consumption', '动态消耗'),
-      subtitle: `${t('dynamic_consumption', '动态消耗')}对冲 · 刚性与损耗管理`,
-      icon: '📉',
-      badge: '对冲核减'
+      icon: '📉'
     },
     audit: {
       title: t('value_audit', '价值确权'),
-      subtitle: `${t('value_audit', '价值确权')}审核 · 双轨溯源与合规`,
-      icon: '🛡️',
-      badge: '合规核验'
+      icon: '🛡️'
     },
     transactions: {
       title: t('internal_transaction', '内部交易'),
-      subtitle: `${t('internal_transaction', '内部交易')}流转 · 资源协同与结算`,
-      icon: '🤝',
-      badge: '协同结算'
+      icon: '🤝'
     },
     evaluation: {
       title: t('value_evaluation', '价值评价'),
-      subtitle: `多维${t('value_evaluation', '价值评价')} · 绩效与贡献度量`,
-      icon: '⚖️',
-      badge: '绩效量化'
+      icon: '⚖️'
     },
     distribution: {
       title: t('value_distribution', '价值分配'),
-      subtitle: `${t('value_distribution', '价值分配')}结算 · 激励与分红兑现`,
-      icon: '💸',
-      badge: '收益兑现'
+      icon: '💸'
     },
     reservoir: {
       title: t('admin_management', '后台管理'),
-      subtitle: `${t('admin_management', '后台管理')} · 资金与蓄水池调控`,
-      icon: '⚙️',
-      badge: '资金蓄水'
+      icon: '⚙️'
     },
     collectors: {
       title: t('collectors_pool', '采集主体'),
-      subtitle: '采集主体矩阵 · 经营单元维护与架构',
-      icon: '📋',
-      badge: '采集主体'
+      icon: '📋'
     },
     personnel: {
       title: t('personnel_pool', '人事矩阵'),
-      subtitle: '人事组织矩阵 · 账号管理与RBAC权限',
-      icon: '👥',
-      badge: '组织架构'
+      icon: '👥'
     },
     account: {
       title: t('my_account', '我的帐户'),
-      subtitle: '个人账户中心 · 个人资产与凭证',
-      icon: '👤',
-      badge: '个人资产'
+      icon: '👤'
     },
     'mobile-account': {
       title: t('my_account', '我的帐户'),
-      subtitle: '移动账户中心 · 个人资产与流水',
-      icon: '📱',
-      badge: '移动视图'
+      icon: '📱'
     },
     instructions: {
       title: t('system_instructions', '系统说明'),
-      subtitle: '系统规范指南 · 业务规则与模型说明',
-      icon: '📖',
-      badge: '规则指引'
+      icon: '📖'
     }
   }), [t]);
 
@@ -1332,9 +1380,7 @@ const AppContent: React.FC = () => {
 
   const activeModuleMeta = MODULE_META[activeTab] || {
     title: '城市守护者',
-    subtitle: '六元价值循环智能体',
-    icon: '🏢',
-    badge: '系统总览'
+    icon: '🏢'
   };
 
   const effectiveBusinessUnits = useMemo(() => {
@@ -1363,6 +1409,7 @@ const AppContent: React.FC = () => {
         onSwitchTab: handleTabChange,
         units: effectiveBusinessUnits,
         meetingSamples,
+        fhctzRecords,
         onSaveMeetingSample,
         systemConfig
       },
@@ -1381,6 +1428,8 @@ const AppContent: React.FC = () => {
         onAuditTransaction,
         onAddCircuitBreaker,
         quotaSnapshots,
+        linkageResultsByMiningId,
+        onRunMineralLinkage: runMineralLinkage,
         processingLogIds,
         persistWorkspaceWithOverrides,
         onPauseAutoSync: setPauseAutoSync,
@@ -1404,32 +1453,62 @@ const AppContent: React.FC = () => {
         users: filteredUsers,
         resources: filteredResources,
         onAudit: processAudit,
+        onRevokeConsumeSuccess: handleRevokeConsumeSuccess,
         processingLogIds,
         onDeleteLog,
         systemConfig,
         onRefreshWorkspace: async () => {
-          try {
-            const data = await fetchWorkspaceData();
-            if (data) {
-              if (data.logs || data.dtcb) {
-                const combined = [...(data.logs || []), ...(data.dtcb || [])];
-                setLogs(combined);
-              }
-              if (data.transactions) setTransactions(data.transactions);
-              if (data.miningResources) setMiningResources(calibrateMiningResources(data.miningResources));
-              if (data.acceptanceRecords) setAcceptanceRecords(data.acceptanceRecords);
-              
-              const currentUnits = jydyUnits.map(u => u.name);
-              if (data.managedUsers) {
-                setManagedUsers(data.managedUsers.map((u: any) => ({
-                  ...u,
-                  center: resolveBusinessUnitName(u.center, currentUnits) || u.center,
-                })));
-              }
-            }
-          } catch (err) {
-            console.error('Failed to refresh workspace in audit tab:', err);
+          const data = await fetchWorkspaceData();
+          if (!data) {
+            throw new Error('工作区刷新返回为空');
           }
+          const fingerprintOverrides: Record<string, any> = {
+            systemLogsLength: Math.max(systemLogs.length, latestSystemLogsLenRef.current),
+          };
+          if (data.logs || data.dtcb) {
+            const rawCombined = [...(data.logs || []), ...(data.dtcb || [])];
+            const combined = rawCombined
+              .filter((l: any) => l !== null && l !== undefined && !l.deleted && l.deleted !== 1)
+              .map((l: any) => ({
+                ...l,
+                month: l.month || getLocalMonthString(l.timestamp),
+                businessDate: l.businessDate || getLocalDateString(l.timestamp),
+                rawAmount: l.rawAmount ?? l.amount ?? 0,
+                dynamicCost: l.dynamicCost ?? 0,
+                netValue: l.netValue ?? 0,
+              }));
+            setLogs(combined);
+            fingerprintOverrides.logs = combined;
+          }
+          if (data.transactions) {
+            setTransactions(data.transactions);
+            fingerprintOverrides.transactions = data.transactions;
+          }
+          if (data.miningResources) {
+            const calibrated = calibrateMiningResources(data.miningResources);
+            setMiningResources(calibrated);
+            fingerprintOverrides.miningResources = calibrated;
+          }
+          if (data.acceptanceRecords) {
+            setAcceptanceRecords(data.acceptanceRecords);
+            fingerprintOverrides.acceptanceRecords = data.acceptanceRecords;
+          }
+          const refreshedFhctz = data.fhctz ?? data.dividendPoolAdjustments;
+          if (Array.isArray(refreshedFhctz)) {
+            setFhctzRecords(refreshedFhctz);
+          }
+
+          const currentUnits = jydyUnits.map(u => u.name);
+          if (data.managedUsers) {
+            const mappedUsers = data.managedUsers.map((u: any) => ({
+              ...u,
+              category: u.category === '统筹水库管理员' ? '水库管理员' : u.category,
+              center: resolveBusinessUnitName(u.center, currentUnits) || u.center,
+            }));
+            setManagedUsers(mappedUsers);
+            fingerprintOverrides.users = mappedUsers;
+          }
+          updateLastSyncedFingerprint(fingerprintOverrides);
         }
       },
       transactions: { 
@@ -1474,6 +1553,7 @@ const AppContent: React.FC = () => {
         resources: filteredResources,
         users: filteredUsers,
         transactions: filteredTransactions,
+        fhctzRecords,
         units: effectiveBusinessUnits,
         currentUser,
         systemConfig
@@ -1540,7 +1620,8 @@ const AppContent: React.FC = () => {
   }, [filteredLogs, auditLogs, filteredResources, filteredUsers, managedUsers, miningResources, jydyUnits, transactions, currentUser, currentTime, logs,
        onSystemAdjustment, onLogSubmit, onConsumptionSubmit, processAudit, onSubmitTransaction, 
        onAuditTransaction, onAddResource, onAddResources, onUpdateResource, onDeleteResource, onUpdateUsers, onClearTestData,
-       circuitBreakers, onAddCircuitBreaker, onRecoverCircuitBreaker, persistWorkspaceWithOverrides, updateLastSyncedFingerprint]);
+       circuitBreakers, onAddCircuitBreaker, onRecoverCircuitBreaker, persistWorkspaceWithOverrides, updateLastSyncedFingerprint,
+       linkageResultsByMiningId, runMineralLinkage, fhctzRecords]);
 
   const components = useMemo(() => {
     if (!currentUser) return {} as any;
@@ -1626,10 +1707,9 @@ const AppContent: React.FC = () => {
       >
         {/* 3 & 5. 顶部的模块标题栏使用 sticky top-0 z-100 背景不透明，滚动时吸顶，切换模块时内容更新 */}
         <header 
-          className="sticky top-0 z-[100] bg-white border-b border-slate-200/90 shadow-sm flex items-center justify-between px-4 md:px-8 py-3 shrink-0"
-          style={{ position: 'sticky', top: 0, zIndex: 100, backgroundColor: '#ffffff' }}
+          className="sticky top-0 z-[100] bg-white border-b border-slate-200/90 shadow-xs flex items-center justify-between px-4 md:px-8 py-2.5 shrink-0"
         >
-          <div className="flex items-center space-x-3 md:space-x-4 min-w-0">
+          <div className="flex items-center gap-3 min-w-0">
              <button 
                onClick={() => setIsMobileMenuOpen(true)}
                className="p-2 hover:bg-slate-100 rounded-xl lg:hidden text-slate-600 shrink-0"
@@ -1638,60 +1718,46 @@ const AppContent: React.FC = () => {
                <span className="text-xl">☰</span>
              </button>
 
-             <div className="flex items-center space-x-3 min-w-0">
-               <div className="w-10 h-10 bg-gradient-to-br from-blue-600 to-indigo-700 rounded-xl flex items-center justify-center text-white font-black text-lg shrink-0 shadow-md border border-white/20">
-                 <span className="transform italic">{activeModuleMeta.icon}</span>
+             <div className="flex items-center gap-2.5 min-w-0">
+               <div className="p-1.5 bg-slate-900 rounded-lg flex items-center justify-center text-white text-base leading-none shrink-0">
+                 <span>{activeModuleMeta.icon}</span>
                </div>
-               <div className="min-w-0">
-                 <div className="flex items-center gap-2">
-                   <h2 className="font-black text-slate-900 tracking-tight text-base md:text-lg truncate">
-                     {activeModuleMeta.title}
-                   </h2>
-                   {activeModuleMeta.badge && (
-                     <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-600 border border-blue-100">
-                       {activeModuleMeta.badge}
-                     </span>
-                   )}
-                 </div>
-                 <p className="text-xs text-slate-500 font-medium truncate hidden sm:block">
-                   {activeModuleMeta.subtitle}
-                 </p>
-               </div>
+               <h2
+                 className="font-bold text-slate-900 tracking-tight text-base md:text-lg truncate"
+                 title={activeModuleMeta.title}
+               >
+                 {activeModuleMeta.title}
+               </h2>
              </div>
           </div>
           
-          <div className="flex items-center space-x-2 md:space-x-4 shrink-0">
+          <div className="flex items-center gap-1.5 md:gap-3 shrink-0">
             {(activeTab === 'account' || activeTab === 'mobile-account') && (
               <button
                 onClick={() => handleTabChange(activeTab === 'mobile-account' ? 'account' : 'mobile-account')}
-                className="text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 font-black text-xs flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors"
+                className="text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 font-semibold text-xs flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors"
                 title={activeTab === 'mobile-account' ? '切换回桌面版我的帐户' : '切换到移动版我的帐户'}
               >
                 <span>{activeTab === 'mobile-account' ? '💻' : '📱'}</span>
                 <span>{activeTab === 'mobile-account' ? '桌面版' : '移动版'}</span>
               </button>
             )}
-            <div className="hidden lg:flex items-center space-x-2 font-bold text-slate-400 mr-1">
-               <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
-               <span className="uppercase tracking-widest font-black text-[10px]">系统运行正常</span>
-            </div>
-            <span className="hidden lg:block h-4 w-px bg-slate-200"></span>
             <SystemAnnouncement currentUser={currentUser} onSystemLog={(action, details) => addSystemLog(action, details)} />
             <span className="h-4 w-px bg-slate-200 hidden sm:inline"></span>
             <button 
               onClick={() => setIsChangePasswordModalOpen(true)}
-              className="text-slate-500 hover:text-slate-900 font-black text-[10px] uppercase tracking-widest flex items-center px-2 py-1.5 rounded-lg hover:bg-slate-100 transition-colors"
+              className="text-slate-600 hover:text-slate-900 font-medium text-xs flex items-center gap-1.5 px-2 py-1.5 rounded-lg hover:bg-slate-100 transition-colors"
               title="修改当前账号登录密码"
             >
-              <span className="mr-1.5">🔑</span>
+              <span>🔑</span>
               <span className="hidden md:inline">修改密码</span>
             </button>
             <button 
               onClick={handleLogout}
-              className="text-slate-500 hover:text-slate-900 font-black text-[10px] uppercase tracking-widest flex items-center px-2 py-1.5 rounded-lg hover:bg-slate-100 transition-colors"
+              className="text-slate-600 hover:text-slate-900 font-medium text-xs flex items-center gap-1.5 px-2 py-1.5 rounded-lg hover:bg-slate-100 transition-colors"
               title="安全退出系统"
             >
-              <span className="mr-1.5 md:mr-2">🚪</span>
+              <span>🚪</span>
               <span className="hidden md:inline">退出登录</span>
             </button>
           </div>
@@ -1714,7 +1780,7 @@ const AppContent: React.FC = () => {
       <ChangePasswordModal 
         isOpen={isChangePasswordModalOpen}
         onClose={() => setIsChangePasswordModalOpen(false)}
-        onUpdate={(oldPassword, newPassword) => onUpdatePassword(currentUser.id, newPassword, oldPassword)}
+        onUpdate={(oldPassword, newPassword) => onUpdatePassword(currentUser.id, newPassword, oldPassword, false)}
       />
       <LegalOverlay
         isOpen={isLegalOpen}

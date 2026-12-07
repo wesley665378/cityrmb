@@ -32,7 +32,7 @@ export const DYNAMIC_COST_CATEGORY_META: Record<
   },
   C: {
     label: 'C类 · C类对冲',
-    desc: '跨单元/指定矿山对冲消耗',
+    desc: '跨单元/指定项目对冲消耗',
     color: '#d97706',
     bg: 'bg-amber-50/60',
     border: 'border-amber-200',

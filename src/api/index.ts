@@ -9,3 +9,5 @@ export * from './resources';
 export * from './ai';
 export * from './jydy';
 export * from './centerRanking';
+export * from './confirmPreview';
+

@@ -1,10 +1,13 @@
 
 import { UI_TOKENS } from '../src/constants/uiTokens';
 import React, { useState, useMemo, useEffect } from 'react';
-import { User, Role, MiningResource, InternalTransaction, TransactionType, TransactionStatus, CircuitBreaker, TransactionFailure, RefineCategory, RefineType, AuditStatus, ValueCreationLog, SystemConfig } from '../types';
+import { User, Role, MiningResource, ProjectStatus, InternalTransaction, TransactionType, TransactionStatus, CircuitBreaker, TransactionFailure, RefineCategory, RefineType, AuditStatus, ValueCreationLog, SystemConfig } from '../types';
+import { deriveProjectStatus, isProjectWritable } from '../src/utils/projectStatus';
+import { formatProjectStatusLabel } from '../src/utils/statusDisplay';
 import { parseCenterList, centerMatch, isResourceAssignedToCenter } from '../src/utils/centerScope';
 import { isDynamicCostLog } from '../src/utils/costCategory';
 import { ProgressBar } from '../src/components/UI';
+import { MiningIdSelect } from '../src/components/MiningIdSelect';
 import { useDedupe } from '../src/hooks/useDedupe';
 import { XLSX, exportWorkbook } from '../src/utils/excelIo';
 import { formatMoney } from '../src/utils/formatMoney';
@@ -323,12 +326,13 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
         map.set(r.id, r);
       }
     });
-    return Array.from(map.values());
+    // 默认仅进行中（可写）项目可发起新的内部资源交易（按 projectStatus SSOT 判定）
+    return Array.from(map.values()).filter(r => isProjectWritable(r));
   }, [resources, allResources, currentUser.center, isAdmin, pendingTransactions]);
 
   const selectedResource = useMemo(() => {
-    return resources.find(r => r.id === miningId);
-  }, [resources, miningId]);
+    return availableMiningResources.find(r => r.id === miningId);
+  }, [availableMiningResources, miningId]);
 
   const valueLogs = useMemo(() => {
     return jzczLogs ?? logs.filter(l => l.confirmationType !== '消耗确权' && l.confirmationType !== '手动确权' && !isDynamicCostLog(l));
@@ -336,8 +340,8 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
 
   const selectedResourceQuadrants = useMemo(() => {
     if (!selectedResource) return null;
-    return aggregateMiningQuadrantsFromLogs(valueLogs, resources, selectedResource.id, currentUser.center, users);
-  }, [selectedResource, valueLogs, resources, currentUser.center, users]);
+    return aggregateMiningQuadrantsFromLogs(valueLogs, allResources || resources, selectedResource.id, currentUser.center, users);
+  }, [selectedResource, valueLogs, allResources, resources, currentUser.center, users]);
 
   // 自动匹配经营单元逻辑 (IT-05-F)
   useEffect(() => {
@@ -391,7 +395,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
     
     if (type === TransactionType.Resource) {
       if (!miningId) {
-        showAlert('请选择关联项目/矿山编号');
+        showAlert('请选择关联项目编号');
         return;
       }
     }
@@ -409,8 +413,8 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
       const initialVal = getInitialValueCapacity(selectedResource);
 
       if (totalRevenue > initialRev || totalValue > initialVal) {
-        recordFailure(currentUser.id, currentUser.name, `矿山[${miningId}]资源超限`, 'resource_limit_exceeded');
-        showAlert(`交易失败：矿山[${miningId}]资源超限。当前款初: ${Math.round(initialRev)}, 产初: ${Math.round(initialVal)}`);
+        recordFailure(currentUser.id, currentUser.name, `项目[${miningId}]资源超限`, 'resource_limit_exceeded');
+        showAlert(`交易失败：项目[${miningId}]资源超限。当前款初: ${Math.round(initialRev)}, 产初: ${Math.round(initialVal)}`);
         return;
       }
     }
@@ -423,7 +427,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
     }).join(', ');
 
     showConfirm(
-      `确定发起内部交易指令？\n\n【交易类别】${type}\n【接收节点】${receiverNames}${miningId ? `\n【关联矿山】${miningId}` : ''}`,
+      `确定发起内部交易指令？\n\n【交易类别】${type}\n【接收节点】${receiverNames}${miningId ? `\n【关联项目】${miningId}` : ''}`,
       async () => {
         const newTxs: InternalTransaction[] = [];
         receiverIds.forEach((rid, index) => {
@@ -560,7 +564,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
           const globalResources = allResources || resources;
           const resource = globalResources.find(r => r.id === tx.miningId);
           if (!resource) {
-            showAlert(`确认失败：未在全量资源库中找到矿山编号 [${tx.miningId}]。操作已中止，交易状态未变更。`);
+            showAlert(`确认失败：未在全量资源库中找到项目编号 [${tx.miningId}]。操作已中止，交易状态未变更。`);
             return;
           }
 
@@ -719,7 +723,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
         '提交日期': formatSubmissionDate(tx.timestamp),
         '提交时间': formatSubmissionTime ? formatSubmissionTime(tx.timestamp) : new Date(tx.timestamp).toLocaleTimeString(),
         '交易类型': tx.type,
-        '关联矿山': tx.miningId || 'N/A',
+        '关联项目': tx.miningId || 'N/A',
         '发起方': managerSource.find(u => u.id === tx.senderId)?.center || managerSource.find(u => u.id === tx.senderId)?.name || tx.senderId,
         '经营单元': managerSource.find(u => u.id === tx.receiverId)?.center || managerSource.find(u => u.id === tx.receiverId)?.name || tx.receiverId,
         '收款额度': tx.revenueAmount || 0,
@@ -755,22 +759,48 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
 
   return (
     <div className="w-full space-y-8 animate-in fade-in duration-500 pb-6 text-[14px]">
-      {/* 顶部控制栏 */}
-      <div className={`flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-4 ${UI_TOKENS.RADIUS_PANEL} shadow-xs border border-slate-200`}>
-        <div className="flex items-center space-x-3">
-          <div className="w-9 h-9 bg-indigo-600 rounded-xl flex items-center justify-center text-white text-base font-bold shadow-xs">
-            🔄
-          </div>
-          <div>
-            <h3 className="text-base font-bold text-slate-900 tracking-tight">
-              内部交易划转工作台
-            </h3>
-            <p className="text-xs text-slate-500">
-              跨经营单元资源流转、确权指令验证与划转统计
-            </p>
-          </div>
+      {/* 顶部工具栏（Tab 切换与操作） */}
+      <div className={`flex flex-wrap items-center justify-between gap-3 bg-white p-3 md:p-4 ${UI_TOKENS.RADIUS_PANEL} shadow-xs border border-slate-200`}>
+        <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+          <button 
+            onClick={() => setActiveTab('trading')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 ${
+              activeTab === 'trading' 
+                ? 'bg-white text-indigo-600 shadow-xs border-b-2 border-indigo-600' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>待办</span>
+            {pendingTransactions.length > 0 && (
+              <span className="bg-rose-500 text-white text-[10px] font-mono font-bold px-1.5 py-0.2 rounded-full">
+                {pendingTransactions.length}
+              </span>
+            )}
+          </button>
+
+          <button 
+            onClick={() => setActiveTab('apply')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              activeTab === 'apply' 
+                ? 'bg-white text-indigo-600 shadow-xs border-b-2 border-indigo-600' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            发起
+          </button>
+
+          <button 
+            onClick={() => setActiveTab('history')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              activeTab === 'history' 
+                ? 'bg-white text-indigo-600 shadow-xs border-b-2 border-indigo-600' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            记录
+          </button>
         </div>
-        
+
         <div className="flex flex-wrap items-center gap-2">
           {persistWorkspaceNow && (
             <button
@@ -784,46 +814,6 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
               <span>保存数据</span>
             </button>
           )}
-
-          <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
-            <button 
-              onClick={() => setActiveTab('trading')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 ${
-                activeTab === 'trading' 
-                  ? 'bg-white text-indigo-600 shadow-xs border-b-2 border-indigo-600' 
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <span>待办</span>
-              {pendingTransactions.length > 0 && (
-                <span className="bg-rose-500 text-white text-[10px] font-mono font-bold px-1.5 py-0.2 rounded-full">
-                  {pendingTransactions.length}
-                </span>
-              )}
-            </button>
-
-            <button 
-              onClick={() => setActiveTab('apply')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                activeTab === 'apply' 
-                  ? 'bg-white text-indigo-600 shadow-xs border-b-2 border-indigo-600' 
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              发起
-            </button>
-
-            <button 
-              onClick={() => setActiveTab('history')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                activeTab === 'history' 
-                  ? 'bg-white text-indigo-600 shadow-xs border-b-2 border-indigo-600' 
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              记录
-            </button>
-          </div>
 
           <button 
             onClick={() => setShowBreakersPanel(!showBreakersPanel)}
@@ -949,18 +939,16 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-1.5 md:col-span-2">
-                    <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider h-4 flex items-center">矿山编号 (唯一定量)</label>
-                    <select
+                    <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider h-4 flex items-center">项目编号 (唯一定量)</label>
+                    <MiningIdSelect
+                      resources={availableMiningResources}
                       value={miningId}
-                      onChange={(e) => setMiningId(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-md px-3 py-2 text-[13px] font-bold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 transition-all cursor-pointer h-10"
+                      onChange={setMiningId}
                       required
-                    >
-                      <option value="">选择关联矿山编号...</option>
-                      {availableMiningResources.map(r => (
-                        <option key={r.id} value={r.id}>{r.id} ({r.status})</option>
-                      ))}
-                    </select>
+                      name="internalTxMiningId"
+                      placeholder="选择关联项目编号..."
+                      emptyPlaceholder="暂无可用项目"
+                    />
                   </div>
 
                   <div className="space-y-1.5 relative md:col-span-2">
@@ -1093,14 +1081,23 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
                               <div>
                                 <h4 className="text-base font-bold text-slate-800 tracking-tight">{selectedResource.id}</h4>
                                 <p className="text-slate-400 text-xs font-medium mt-0.5">
-                                  {selectedResource.types?.join(' / ') || '矿山项目'}
+                                  {selectedResource.types?.join(' / ') || '项目资源'}
                                 </p>
                               </div>
-                              <span className={`px-3 py-1 rounded-lg text-xs font-bold ${
-                                selectedResource.status === '勘探中' ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'
-                              }`}>
-                                {selectedResource.status}
-                              </span>
+                              {(() => {
+                                const projectStatus = deriveProjectStatus(selectedResource).status;
+                                const badgeClass =
+                                  projectStatus === ProjectStatus.Archived
+                                    ? 'bg-slate-400 text-white'
+                                    : projectStatus === ProjectStatus.Capping
+                                      ? 'bg-amber-100 text-amber-700'
+                                      : 'bg-blue-100 text-blue-700';
+                                return (
+                                  <span className={`px-3 py-1 rounded-lg text-xs font-bold ${badgeClass}`}>
+                                    {formatProjectStatusLabel(projectStatus)}
+                                  </span>
+                                );
+                              })()}
                             </div>
 
                             {/* 未确权产值分布 */}
@@ -1350,7 +1347,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
                           </div>
                         );
                       })() : (
-                        <span className="text-slate-400 font-medium text-xs">请先选择矿山</span>
+                        <span className="text-slate-400 font-medium text-xs">请先选择项目</span>
                       )}
                     </div>
                   </div>
@@ -1457,7 +1454,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
                              <span className="text-xs font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">
                                 {tx.type}
                              </span>
-                             {tx.miningId && <span className="text-xs text-slate-500 font-medium ml-2">矿山: {tx.miningId}</span>}
+                             {tx.miningId && <span className="text-xs text-slate-500 font-medium ml-2">项目: {tx.miningId}</span>}
                           </td>
                           <td className="px-4 py-2.5">
                              <div className="flex items-center space-x-2 text-xs font-medium text-slate-800">

@@ -152,16 +152,130 @@ const getBaseUrl = (): string => {
   return import.meta.env.VITE_API_BASE || '';
 };
 
-async function request<T>(endpoint: string, options: RequestInit = {}, timeoutMs: number = 60000): Promise<T> {
+export interface ApiRequestOptions extends RequestInit {
+  /** 可选写接口幂等键；传入时自动注入 Idempotency-Key 请求头，未传时保持原行为 */
+  idempotencyKey?: string;
+}
+
+const IDEMPOTENCY_QUALIFIER_SLUG_MAP: Record<string, string> = {
+  '已确权': 'confirmed',
+  '入库': 'confirmed',
+  confirmed: 'confirmed',
+  approved: 'confirmed',
+  '已驳回': 'rejected',
+  rejected: 'rejected',
+  '待确权': 'pending',
+  pending: 'pending',
+  '撤销': 'revoke',
+  '撤销确权': 'revoke',
+  revoke: 'revoke',
+};
+
+const isIso88591HeaderValue = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code > 0xff || code === 0x0a || code === 0x0d) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/**
+ * 将幂等键单个分段归一为纯 ASCII（仅保留 [A-Za-z0-9._-]）：
+ * - 已确权 / Confirmed / Approved / 入库 -> confirmed
+ * - 已驳回 / Rejected -> rejected
+ * - 其它中文或非 ASCII -> encodeURIComponent 后仅保留 [A-Za-z0-9._-]
+ */
+export const sanitizeIdempotencySegment = (raw: string, fallback: string = 'item'): string => {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return fallback;
+
+  const mapped =
+    IDEMPOTENCY_QUALIFIER_SLUG_MAP[trimmed] ||
+    IDEMPOTENCY_QUALIFIER_SLUG_MAP[trimmed.toLowerCase()];
+  if (mapped) return mapped;
+
+  if (/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  const encoded = encodeURIComponent(trimmed)
+    .replace(/%/g, '_')
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  return encoded || fallback;
+};
+
+/**
+ * 护栏：确保任意写入 Idempotency-Key 请求头的值严格为纯 ASCII [A-Za-z0-9._:-]
+ */
+export const sanitizeIdempotencyHeaderValue = (rawKey: string): string => {
+  const trimmed = String(rawKey ?? '').trim();
+  if (!trimmed) return '';
+
+  const parts = trimmed.split(':').map((seg, idx) => sanitizeIdempotencySegment(seg, idx === 0 ? 'op' : 'item'));
+  const normalized = parts.join(':').replace(/[^A-Za-z0-9._:-]/g, '_');
+  return normalized;
+};
+
+/**
+ * 生成稳定写操作幂等键：`${action}:${targetId}:${qualifier}:${attemptNonce}`
+ * 所有分段强制 ASCII 归一，防止中文状态/姓名/备注触发浏览器 fetch headers non ISO-8859-1 报错。
+ * 同一用户点击动作内复用同一 nonce，新点击生成新 nonce。
+ */
+export const buildIdempotencyKey = (
+  action: string,
+  targetId: string,
+  qualifier: string,
+  attemptNonce?: string,
+): string => {
+  const safeAction = sanitizeIdempotencySegment(action, 'op');
+  const safeTarget = sanitizeIdempotencySegment(targetId, 'target');
+  const safeQualifier = sanitizeIdempotencySegment(qualifier, 'default');
+  const safeNonce = sanitizeIdempotencySegment(
+    attemptNonce || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    `${Date.now()}`,
+  );
+  return `${safeAction}:${safeTarget}:${safeQualifier}:${safeNonce}`;
+};
+
+async function request<T>(endpoint: string, options: ApiRequestOptions = {}, timeoutMs: number = 60000): Promise<T> {
   const url = `${getBaseUrl()}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const { idempotencyKey, ...fetchOptions } = options;
   
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string> || {}),
+    ...(fetchOptions.headers as Record<string, string> || {}),
   };
 
+  if (idempotencyKey && idempotencyKey.trim()) {
+    const safeKey = sanitizeIdempotencyHeaderValue(idempotencyKey);
+    if (safeKey) {
+      headers['Idempotency-Key'] = safeKey;
+    }
+  }
+
   if (currentAuthToken) {
-    headers['Authorization'] = `Bearer ${currentAuthToken}`;
+    const cleanToken = currentAuthToken.trim();
+    if (!isIso88591HeaderValue(cleanToken)) {
+      throw new ApiError('登录凭证包含非法字符，请重新登录后再试', 401);
+    }
+    headers['Authorization'] = `Bearer ${cleanToken}`;
+  }
+
+  // HTTP Header ISO-8859-1 护栏：发送前校验，防止浏览器报难懂的 non ISO-8859-1 异常
+  for (const [headerName, headerVal] of Object.entries(headers)) {
+    if (typeof headerVal !== 'string') continue;
+    if (!isIso88591HeaderValue(headerVal)) {
+      if (headerName.toLowerCase() === 'idempotency-key') {
+        headers[headerName] = sanitizeIdempotencyHeaderValue(headerVal);
+      } else {
+        throw new ApiError(`请求头 ${headerName} 包含不支持的非 ASCII 字符，已拦截本次请求`, 400);
+      }
+    }
   }
 
   const controller = new AbortController();
@@ -170,9 +284,9 @@ async function request<T>(endpoint: string, options: RequestInit = {}, timeoutMs
   }, timeoutMs);
 
   const config: RequestInit = {
-    ...options,
+    ...fetchOptions,
     headers,
-    signal: options.signal || controller.signal,
+    signal: fetchOptions.signal || controller.signal,
   };
 
   let response: Response;
@@ -226,15 +340,15 @@ async function request<T>(endpoint: string, options: RequestInit = {}, timeoutMs
 }
 
 export const apiClient = {
-  get: <T>(endpoint: string, options?: RequestInit) => 
+  get: <T>(endpoint: string, options?: ApiRequestOptions) => 
     request<T>(endpoint, { ...options, method: 'GET' }),
 
-  post: <T>(endpoint: string, body?: any, options?: RequestInit) => 
+  post: <T>(endpoint: string, body?: any, options?: ApiRequestOptions) => 
     request<T>(endpoint, { ...options, method: 'POST', body: body !== undefined ? JSON.stringify(body) : undefined }),
 
-  put: <T>(endpoint: string, body?: any, options?: RequestInit) => 
+  put: <T>(endpoint: string, body?: any, options?: ApiRequestOptions) => 
     request<T>(endpoint, { ...options, method: 'PUT', body: body !== undefined ? JSON.stringify(body) : undefined }),
 
-  delete: <T>(endpoint: string, options?: RequestInit) => 
+  delete: <T>(endpoint: string, options?: ApiRequestOptions) => 
     request<T>(endpoint, { ...options, method: 'DELETE' }),
 };

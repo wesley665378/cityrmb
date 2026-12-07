@@ -1,7 +1,8 @@
 import React, { useState, useMemo } from 'react';
-import { ValueCreationLog, User, MiningResource, AuditStatus, Role } from '../types';
+import { ValueCreationLog, User, MiningResource, ProjectStatus, AuditStatus, Role } from '../types';
 import { resolveLogPackageNet } from '../utils/reconcileMiningFromLogs';
-import { isMineralArchived } from '../utils/projectStatus';
+import { deriveProjectStatus } from '../utils/projectStatus';
+import { formatProjectStatusLabel } from '../utils/statusDisplay';
 import { formatAmount } from '../utils/formatters';
 import { InfoTip } from './InfoTip';
 import { Lock, ShieldCheck, AlertTriangle, Search, Filter, Layers, CheckCircle2 } from 'lucide-react';
@@ -67,15 +68,11 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
 
       if (!isApprovedOrConfirmed) return false;
 
-      // 矿山生命周期状态检查 (ARCHIVED 或 SEALED)
+      // 项目生命周期状态检查（严格按 projectStatus SSOT 判定：仅允许待封存/已结案项目）
       const res = resourceMap.get(l.miningId);
-      const lifecycle = String(res?.lifecycleStatus || '').toLowerCase();
-      const resStatus = String(res?.status || '').toLowerCase();
-      
-      const isArchived = lifecycle === 'archived' || isMineralArchived(res);
-      const isSealed = lifecycle === 'sealed' || resStatus === '已封存' || resStatus === 'sealed' || resStatus === 'capping' || resStatus === '待封存';
-
-      if (!isArchived && !isSealed) return false;
+      if (!res) return false;
+      const { status: projStatus } = deriveProjectStatus(res);
+      if (projStatus !== ProjectStatus.Capping && projStatus !== ProjectStatus.Archived) return false;
 
       // 采集人唯一归属校验：严禁使用矿山 assignedTo、rankId 或松散 center 兜底
       const collectorId = l.recordedCollectorId;
@@ -102,13 +99,13 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
       return {
         logId: l.id,
         miningId: l.miningId,
-        miningName: res?.id || l.miningId || '未知矿山',
+        miningName: res?.id || l.miningId || '未知项目',
         collectorId: collector.id,
         collectorName: collector.name || '未知采集人',
         center: collector.center || '未指派单元',
         category: l.category,
         type: l.type,
-        lifecycleStatus: isMineralArchived(res) ? '已归档' : '已封存',
+        lifecycleStatus: formatProjectStatusLabel(deriveProjectStatus(res).status),
         packageNet,
         timestamp: l.timestamp || Date.now(),
         businessMonth: l.month || '当前周期',
@@ -182,7 +179,7 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
         <div className="flex items-center gap-3 self-end md:self-center">
           <div className="text-right">
             <div className="text-[10px] uppercase text-slate-400 font-bold tracking-wider">封存分红总额</div>
-            <div className="text-xl font-mono font-black text-emerald-400">¥ {formatAmount(totalSealedAmount)}</div>
+            <div className="text-xl font-mono font-black text-emerald-400">{formatAmount(totalSealedAmount)}</div>
           </div>
         </div>
       </div>
@@ -211,7 +208,7 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
 
         <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex items-center justify-between">
           <div>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">封存矿山/项目数</p>
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">封存项目数</p>
             <p className="text-lg font-mono font-black text-slate-900 mt-1">{uniqueResourcesCount} <span className="text-xs font-normal text-slate-500">个</span></p>
           </div>
           <div className="w-10 h-10 bg-amber-50 text-amber-600 rounded-xl flex items-center justify-center">
@@ -227,7 +224,7 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
             <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
-              placeholder="搜索采集人姓名、矿山名称..."
+              placeholder="搜索采集人姓名、项目名称..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
@@ -270,10 +267,10 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
               <tr className="bg-slate-50/80 border-b border-slate-300 text-[10px] font-bold text-slate-500 uppercase tracking-wider">
                 <th className="py-1.5 px-4 border-r border-slate-300 whitespace-nowrap">采集人</th>
                 <th className="py-1.5 px-4 border-r border-slate-300 whitespace-nowrap">归属单元</th>
-                <th className="py-1.5 px-4 border-r border-slate-300 whitespace-nowrap">关联封存项目/矿山</th>
+                <th className="py-1.5 px-4 border-r border-slate-300 whitespace-nowrap">关联封存项目</th>
                 <th className="py-1.5 px-4 border-r border-slate-300 whitespace-nowrap">生命周期状态</th>
                 <th className="py-1.5 px-4 border-r border-slate-300 whitespace-nowrap">业务月份</th>
-                <th className="py-1.5 px-4 text-right whitespace-nowrap">包净额 / 分红基数 (¥)</th>
+                <th className="py-1.5 px-4 text-right whitespace-nowrap">包净额 / 分红基数</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
@@ -311,7 +308,7 @@ export const SealedDividendTable: React.FC<SealedDividendTableProps> = ({
                       {item.businessMonth}
                     </td>
                     <td className="py-1.5 px-4 text-right font-mono font-black text-emerald-600 whitespace-nowrap text-sm">
-                      ¥ {formatAmount(item.packageNet)}
+                      {formatAmount(item.packageNet)}
                     </td>
                   </tr>
                 ))

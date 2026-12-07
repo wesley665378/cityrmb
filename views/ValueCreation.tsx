@@ -2,18 +2,20 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useDedupe } from '../src/hooks/useDedupe';
 import { useCircuitBreaker } from '../src/hooks/useCircuitBreaker';
-import { TIER_COEFFICIENTS, USER_LIST, UI_LABELS, GUARDIAN_MODAL_TITLE } from '@/constants';
+import { USER_LIST, UI_LABELS, GUARDIAN_MODAL_TITLE } from '@/constants';
 import { 
   User, MiningResource, ValueCreationLog, RefineCategory, AuditStatus, Role, RefineType,
   InternalTransaction, TransactionStatus, TransactionType, CircuitBreaker, QuotaSnapshot,
-  ProjectStatus
+  ProjectStatus, MineralLinkageResponse
 } from '../types';
 import { 
-  reconcileMiningLogs, 
+  resolveLogPackageNet,
   sumConfirmedRevenuePackage, 
   sumValueConversionPackage, 
   sumIncomeProductionPackage 
 } from '@/utils/reconcileMiningFromLogs';
+import { fetchMineralStatus } from '@/api/resources';
+import { sanitizeErrorMessage } from '@/api/client';
 import { 
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, 
   Cell, Legend, CartesianGrid, ComposedChart, Line, PieChart, Pie
@@ -23,7 +25,7 @@ import StandardModal from '@/components/StandardModal';
 import { TERMINOLOGY } from '@/constants/terminology';
 import { aggregateMiningQuadrantsFromLogs, calculateSingleResourceQuadrants } from '@/utils/purification';
 import { XLSX, exportWorkbook, buildExcelFilename, EXCEL_IMPORT_MAX_BYTES, EXCEL_IMPORT_MAX_ROWS } from '@/utils/excelIo';
-import { calculateHistoricalNetValue, calculateDualTrackCoreMatrices, calculateT1PlusValue, calculateT1PlusRevenue } from '@/utils/business';
+import { calculateDualTrackCoreMatrices, calculateT1PlusValue, calculateT1PlusRevenue } from '@/utils/business';
 import { calculateHedgeCapacitiesAndWeights, normalizeRefineTier, resolveLogRefineTier, calculateInjectedAmount, getRawInputAmount } from '@/utils/consumptionHedge';
 import { isDynamicCostLog } from '@/utils/costCategory';
 import { deriveProjectStatus, isProjectWritable } from '@/utils/projectStatus';
@@ -34,7 +36,8 @@ import { isSalaryActiveForMonth } from '@/utils/employmentStatus';
 import { userCenterMatchesBusinessUnit, businessUnitLabelsEqual } from '@/utils/businessUnitName';
 import { isCenterManagerUser, sortCenterManagers } from '@/utils/centerManager';
 import { centerMatch, isGlobalReader, filterAuditLogsByCenter } from '@/utils/centerScope';
-import { labelBusinessUnit, labelLogBusinessUnitFromMine } from '@/utils/statusDisplay';
+import { labelBusinessUnit, labelLogBusinessUnitFromMine, formatProjectStatusLabel } from '@/utils/statusDisplay';
+import { MiningIdSelect } from '@/components/MiningIdSelect';
 import { formatCollectorDisplay, resolveCollector, getUserCompletenessScore } from '@/utils/collector';
 import { safeGetItem, safeSetItem, safeRemoveItem } from '@/utils/safeLocalStorage';
 import { formatConfirmationType } from '@/utils/formatters';
@@ -223,6 +226,8 @@ interface ValueCreationProps {
   circuitBreakers?: CircuitBreaker[];
   onAddCircuitBreaker?: (cb: CircuitBreaker) => void;
   quotaSnapshots?: Record<string, QuotaSnapshot>;
+  linkageResultsByMiningId?: Record<string, MineralLinkageResponse>;
+  onRunMineralLinkage?: (miningId: string) => Promise<MineralLinkageResponse>;
   processingLogIds?: Set<string>;
   persistWorkspaceWithOverrides?: (overrides?: { logs?: ValueCreationLog[]; importBatchId?: string }, options?: { silent?: boolean; successMessage?: string; loadingMessage?: string; toastId?: string | number }) => Promise<void>;
   onPauseAutoSync?: (paused: boolean) => void;
@@ -243,12 +248,13 @@ export const tierDisplayMap: Record<string, { name: string, desc: string }> = {
 
 const ValueCreation: React.FC<ValueCreationProps> = ({ 
   user, users = [], managedUsers: allManagedUsersProp, resources, logs, jzczLogs: jzczLogsProp, hedgeLogs: hedgeLogsProp, auditLogs: auditLogsProp, onLogSubmit, transactions = [], onConfirmTransaction, circuitBreakers = [], onAddCircuitBreaker,
-  quotaSnapshots = {}, processingLogIds = new Set(), persistWorkspaceWithOverrides, onPauseAutoSync, systemConfig
+  quotaSnapshots = {}, linkageResultsByMiningId = {}, onRunMineralLinkage, processingLogIds = new Set(), persistWorkspaceWithOverrides, onPauseAutoSync, systemConfig
 }) => {
   const { t } = useTerms();
   const hedgeLogs = useMemo(() => hedgeLogsProp || auditLogsProp || logs, [hedgeLogsProp, auditLogsProp, logs]);
   const canExport = useMemo(() => canExportExcel(user, systemConfig), [user, systemConfig]);
-  const miningReconciliations = useMemo(() => reconcileMiningLogs(logs, resources), [logs, resources]);
+  const [linkageLoadingId, setLinkageLoadingId] = useState<string | null>(null);
+  const [linkageErrorByMiningId, setLinkageErrorByMiningId] = useState<Record<string, string>>({});
 
   const [managedUsers, setManagedUsers] = useState<User[]>(() => (allManagedUsersProp && allManagedUsersProp.length > 0 ? allManagedUsersProp : (users || [])));
   // 全量人事主源（用于跨单元流水采集人解析、center 映射、包汇总、导出等）
@@ -283,9 +289,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
   const [selectedOperatorId, setSelectedOperatorId] = useState<string>(user.id);
   const [selectedCollectors, setSelectedCollectors] = useState<{ id: string, amount: number, rawAmount?: number }[]>([]);
   const [selectedMiningId, setSelectedMiningId] = useState('');
-  const [isMiningDropdownOpen, setIsMiningDropdownOpen] = useState(false);
   const [isMineDetailOpen, setIsMineDetailOpen] = useState(false);
-  const [miningSearchTerm, setMiningSearchTerm] = useState('');
   const { modalState, showAlert, showConfirm, closeModal } = useCityGuardianModal();
   const { isLocked } = useDedupe(500);
   const { isBroken, retryAfter, recordFailure, recordSuccess } = useCircuitBreaker();
@@ -313,21 +317,6 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
   useEffect(() => {
     setSelectedOperatorId(user.id);
   }, [user.id]);
-
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (!target.closest('.mining-dropdown-container')) {
-        setIsMiningDropdownOpen(false);
-      }
-    };
-    if (isMiningDropdownOpen) {
-      window.addEventListener('click', handleClickOutside);
-    }
-    return () => {
-      window.removeEventListener('click', handleClickOutside);
-    };
-  }, [isMiningDropdownOpen]);
 
   useEffect(() => {
     const resource = resources.find(r => r.id === selectedMiningId);
@@ -548,21 +537,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     }
   }, [availableResources, selectedMiningId]);
 
-  // 矿山占用同源：基于实际流水 logs 统一计算已确权、待确权及已提炼占用量，避免与 JSON 分叉
-  const mineralOccupancy = useMemo(() => {
-    // VC-03-F: 使用 SSOT 统一口径
-    const q = aggregateMiningQuadrantsFromLogs(logs, resources, selectedResource?.id, user.center, managedUsers);
-    return {
-      confirmedRevenue: q.revenue.confirmed,
-      pendingRevenue: q.revenue.pending,
-      confirmedValue: q.value.confirmed,
-      pendingValue: q.value.pending,
-      minedRevenue: q.revenue.mined,
-      minedValue: q.value.mined,
-      unconfirmedRevenue: q.revenue.unconfirmed,
-      unconfirmedValue: q.value.unconfirmed
-    };
-  }, [selectedResource, logs, resources, user.center, managedUsers]);
+  // 联动确权已彻底降级为「服务端权威展示 + 发指令」，禁止使用带 user.center 切片的本地四象限占用推算联动可转额度。
 
   // 按输入数 (rawAmount，无则 amount) 计算占用量 (仅供 ProgressBar 进度条分子 & 最高可提炼量/超额提示使用)
   const rawInputOccupancy = useMemo(() => {
@@ -655,82 +630,65 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
 
   const hasCustomFactor = isRefineTypeCustomFactor || isResourceCustomFactor;
 
-  // 1. 核心核算算法：角色 * 资产 * 阶梯
-  const getFactorForCollector = React.useCallback((collectorId: string) => {
-    // 优先从矿山私有配方中获取系数
-    if (selectedResource) {
-      if (selectedCategory === RefineCategory.Value) {
-        if (selectedRefineType && selectedResource.refineTypeFactors?.[selectedRefineType as RefineType]?.customValueFactor !== undefined) {
-          return selectedResource.refineTypeFactors[selectedRefineType as RefineType]!.customValueFactor;
-        }
-        if (selectedResource.customValueFactor !== undefined) {
-          return selectedResource.customValueFactor;
-        }
-      }
-      if (selectedCategory === RefineCategory.Revenue) {
-        if (selectedRefineType && selectedResource.refineTypeFactors?.[selectedRefineType as RefineType]?.customRevenueFactor !== undefined) {
-          return selectedResource.refineTypeFactors[selectedRefineType as RefineType]!.customRevenueFactor;
-        }
-        if (selectedResource.customRevenueFactor !== undefined) {
-          return selectedResource.customRevenueFactor;
-        }
-      }
-    }
+  // 服务端单矿状态（GET /api/minerals/:id/status）缓存：提供权威 C 权 / B2 权展示，禁止前端用系数重算净值
+  const [mineralStatusMap, setMineralStatusMap] = useState<Record<string, { cWeight?: number; b2Weight?: number }>>({});
 
-    const collector = managedUsers.find(u => u.id === collectorId);
-    if (!collector) return 0;
-
-    const isHighValueExpert = (collector.category || '').includes('高产专') || (collector.secondaryRoles || []).includes('高产专');
-    const isHighRevenueExpert = (collector.category || '').includes('高款专') || (collector.secondaryRoles || []).includes('高款专');
-    const isRevenueSpecialist = isRevenueExpert(collector);
-
-    // ... (Keep existing coeffs logic check if needed or just use coefficients)
-    const vCoeffs = isHighValueExpert ? TIER_COEFFICIENTS.VALUE_MANAGER : TIER_COEFFICIENTS.VALUE_CHAN;
-
-    const tier = normalizeRefineTier(selectedTier);
-    if (selectedCategory === RefineCategory.Value) {
-      if (tier === 'T1') return vCoeffs.Enterprise;
-      if (tier === 'T2') return vCoeffs.Bidding;
-      if (tier === 'T3') return vCoeffs.SafetyEval;
-      return vCoeffs.OccHealth;
-    }
-
-    const rCoeffs = isHighRevenueExpert ? TIER_COEFFICIENTS.REVENUE_HIGH : TIER_COEFFICIENTS.REVENUE_MID_INITIAL;
-
-    if (tier === 'T1') return rCoeffs.Enterprise;
-    if (tier === 'T2') return rCoeffs.Bidding;
-    if (tier === 'T3') return rCoeffs.SafetyEval;
-    return rCoeffs.SafetyEval; // Default
-  }, [selectedCategory, selectedTier, managedUsers, selectedResource, selectedRefineType]);
-
-  const getHedgeWeight = React.useCallback((collectorId: string, amount: number) => {
-    if (!selectedResource) return { cWeight: 1, b2Weight: 1, combined: 1 };
-
-    const hedgeInfo = calculateHedgeCapacitiesAndWeights(selectedResource, hedgeLogs);
-    
-    const isRevenue = selectedCategory === RefineCategory.Revenue;
-    const cWeight = hedgeInfo.cWeightRev;
-    const b2Weight = hedgeInfo.b2Weight;
-
-    return {
-      cWeight,
-      b2Weight,
-      combined: isRevenue ? cWeight : cWeight * b2Weight
+  useEffect(() => {
+    const id = selectedMiningId?.trim();
+    if (!id) return;
+    let cancelled = false;
+    fetchMineralStatus(id)
+      .then((status) => {
+        if (cancelled) return;
+        setMineralStatusMap((prev) => ({
+          ...prev,
+          [id]: {
+            cWeight: status.cWeight,
+            b2Weight: status.b2Weight,
+          },
+        }));
+      })
+      .catch(() => {
+        // 读取失败时不覆盖已有缓存，也不触发本地伪算写回
+      });
+    return () => {
+      cancelled = true;
     };
-  }, [selectedCategory, selectedResource, hedgeLogs]);
+  }, [selectedMiningId]);
 
-  const calculateNetValueForCollector = React.useCallback((collectorId: string, amount: number) => {
-    const factor = getFactorForCollector(collectorId);
-    const weights = getHedgeWeight(collectorId, amount);
-    
-    // 统一公式：总预测收款包 = 注入积分 * [复合对冲权重] * 提炼因子
-    // 特殊逻辑：产专角色提报款项时，需通过 C 和 B2 双重对冲
-    return amount * weights.combined * factor;
-  }, [getFactorForCollector, getHedgeWeight]);
+  const resolveServerWeights = React.useCallback((resource?: MiningResource | null, log?: ValueCreationLog | null) => {
+    const logC = log?.cClassRatio !== undefined && log?.cClassRatio !== null && Number.isFinite(Number(log.cClassRatio))
+      ? Number(log.cClassRatio)
+      : undefined;
+    const logB2 = log?.b2ClassRatio !== undefined && log?.b2ClassRatio !== null && Number.isFinite(Number(log.b2ClassRatio))
+      ? Number(log.b2ClassRatio)
+      : undefined;
 
-  const totalNetValue = useMemo(() => {
-    return selectedCollectors.reduce((sum, c) => sum + calculateNetValueForCollector(c.id, c.amount), 0);
-  }, [selectedCollectors, calculateNetValueForCollector]);
+    const statusEntry = resource?.id ? mineralStatusMap[resource.id] : undefined;
+    const resC = (resource as any)?.cWeight !== undefined && (resource as any)?.cWeight !== null && Number.isFinite(Number((resource as any).cWeight))
+      ? Number((resource as any).cWeight)
+      : undefined;
+    const resB2 = (resource as any)?.b2Weight !== undefined && (resource as any)?.b2Weight !== null && Number.isFinite(Number((resource as any).b2Weight))
+      ? Number((resource as any).b2Weight)
+      : undefined;
+
+    const cWeight = logC ?? statusEntry?.cWeight ?? resC;
+    const b2Weight = logB2 ?? statusEntry?.b2Weight ?? resB2;
+    return { cWeight, b2Weight };
+  }, [mineralStatusMap]);
+
+  const getHedgeWeight = React.useCallback((_collectorId: string, _amount: number) => {
+    if (!selectedResource) return { cWeight: 1, b2Weight: 1, combined: 1 };
+    const { cWeight, b2Weight } = resolveServerWeights(selectedResource);
+    const safeC = cWeight ?? 1;
+    const safeB2 = b2Weight ?? 1;
+    const isRevenue = selectedCategory === RefineCategory.Revenue;
+    return {
+      cWeight: safeC,
+      b2Weight: safeB2,
+      combined: isRevenue ? safeC : safeC * safeB2
+    };
+  }, [selectedCategory, selectedResource, resolveServerWeights]);
 
   // 2. 成本分摊统计：计算所有采集主体的历史总提报行数
   const collectorLineStats = useMemo(() => {
@@ -750,7 +708,17 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                      timePeriod === 'quarterly' ? 90 * 24 * 3600 * 1000 : 
                      365 * 24 * 3600 * 1000;
     
-    const approvedLogs = logs.filter(l => l.status === AuditStatus.Approved && (now - l.timestamp) < filterMs);
+    // 附录 I 口径：收款仅已确权；产值含已确权与待确权联动，排除入库收款、动态消耗与系统兜底
+    const packageLogs = logs.filter(l => {
+      if (!l || isDynamicCostLog(l) || (now - l.timestamp) >= filterMs) return false;
+      if (l.confirmationType === '系统兜底确权' || (l.confirmationType as any) === '统筹补足' || l.miningId === 'RESERVOIR') return false;
+      const isConfirmed = l.status === AuditStatus.Confirmed || (l.status as string) === '已确权';
+      const isLinkedPending = (l.status === AuditStatus.Pending || (l.status as string) === '待确权') &&
+        (l.confirmationType === '联动确权' || (l.confirmationType as any) === '联动');
+      if (l.category === RefineCategory.Revenue) return isConfirmed;
+      if (l.category === RefineCategory.Value) return isConfirmed || isLinkedPending;
+      return false;
+    });
     
     // 按角色汇总
     const roleMap: Record<string, { income: number; cost: number; count: number }> = {
@@ -762,7 +730,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     // 按具体采集主体汇总 (Top 8 排行)
     const personMap: Record<string, { name: string; income: number; cost: number; roi: number }> = {};
 
-    approvedLogs.forEach(log => {
+    packageLogs.forEach(log => {
       const collector = managedUsers.find(u => u.id === log.recordedCollectorId);
       if (!collector) return;
 
@@ -773,7 +741,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
       const totalLines = collectorLineStats[collector.id] || 1;
       const costPerEntry = salaryPackage / totalLines;
 
-      const finalValue = calculateHistoricalNetValue(log, resources, managedUsers);
+      const finalValue = resolveLogPackageNet(log);
 
       // 角色汇总更新
       roleMap[roleName].income += finalValue;
@@ -802,10 +770,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
       .sort((a, b) => b.个人投资回报率 - a.个人投资回报率)
       .slice(0, 8);
 
-    // 按资产类别汇总
+    // 按资产类别汇总（库存 netValue 累加）
     const categoryMap: Record<string, number> = {
-      '收款': approvedLogs.filter(l => l.category === RefineCategory.Revenue).reduce((acc, curr) => acc + calculateHistoricalNetValue(curr, resources, managedUsers), 0),
-      '产值': approvedLogs.filter(l => l.category === RefineCategory.Value).reduce((acc, curr) => acc + calculateHistoricalNetValue(curr, resources, managedUsers), 0)
+      '收款': sumConfirmedRevenuePackage(packageLogs),
+      '产值': sumValueConversionPackage(packageLogs)
     };
     const categoryChart = Object.entries(categoryMap).map(([name, value]) => ({ name, value }));
 
@@ -813,9 +781,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
   }, [logs, managedUsers, timePeriod, collectorLineStats]);
 
   const dataIntegrityStatus = useMemo(() => {
-    if (!selectedResource) return { ok: true, msg: '等待选择矿山', stats: null };
+    if (!selectedResource) return { ok: true, msg: '等待选择项目', stats: null };
     
     const hedgeInfo = calculateHedgeCapacitiesAndWeights(selectedResource, hedgeLogs);
+    const serverWeights = resolveServerWeights(selectedResource);
 
     const pendingC = getCClassCostForResource(AuditStatus.Pending);
     const pendingB2 = getB2ClassCostForResource(AuditStatus.Pending);
@@ -828,11 +797,11 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
         currentB2: hedgeInfo.B2, 
         pendingC, 
         pendingB2, 
-        cWeight: hedgeInfo.cWeightRev, 
-        b2Weight: hedgeInfo.b2Weight 
+        cWeight: serverWeights.cWeight ?? 1, 
+        b2Weight: serverWeights.b2Weight ?? 1 
       }
     };
-  }, [selectedResource, getCClassCostForResource, getB2ClassCostForResource, hedgeLogs, selectedCategory]);
+  }, [selectedResource, getCClassCostForResource, getB2ClassCostForResource, hedgeLogs, resolveServerWeights]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -858,7 +827,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     if (!isAdminOrNpc(user) && selectedResource) {
       const allowedStr = selectedCategory === RefineCategory.Revenue ? selectedResource.assignedToRevenue : selectedResource.assignedToValue;
       if (!centerMatch(allowedStr, user.center) && !centerMatch(selectedResource.assignedTo, user.center)) {
-        showAlert(`权限不足：矿山 [${selectedResource.id}] 的${selectedCategory === RefineCategory.Revenue ? '收款' : '产值'}权限未指派给您所在的单元 [${user.center}]。`);
+        showAlert(`权限不足：项目 [${selectedResource.id}] 的${selectedCategory === RefineCategory.Revenue ? '收款' : '产值'}权限未指派给您所在的单元 [${user.center}]。`);
         return;
       }
     }
@@ -924,9 +893,9 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
         const inputLabel = isVal ? '输入产值' : '输入收款';
         const initLabel = isVal ? '产初' : '款初';
 
-        const calcFormula = `${initLabel}(${initialCap}) - 已确(输入)(${confirmed}) - 待确(输入)(${pending}) - 入库(输入)(${mined}) = ${maxVal}`;
+        const calcFormula = `${initLabel}(${initialCap}) − 已确(输入)(${confirmed}) − 待确(输入)(${pending}) − 入库(输入)(${mined}) = 最高可提炼量(${maxVal})`;
 
-        showAlert(`超额限制：本次${inputLabel}（${totalRawInput}）超过最高可提炼量（${maxVal}）。\n核算口径：${calcFormula}`);
+        showAlert(`超额限制：本次${inputLabel}（${totalRawInput}）超过了当前最高可提炼量（${maxVal}）。\n核算口径：${calcFormula}`);
         return;
       }
       
@@ -939,7 +908,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
             id: `CB${Date.now()}`,
             targetId: user.id, // 锁定具体用户 id
             targetName: user.name,
-            reason: `[价值创造熔断] ${reason} | 矿山:${selectedMiningId}`,
+            reason: `[价值创造熔断] ${reason} | 项目:${selectedMiningId}`,
             type: 'both',
             status: 'active',
             createdAt: Date.now(),
@@ -980,11 +949,11 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
       if (selectedCategory === RefineCategory.Value) {
         const { status } = deriveProjectStatus(selectedResource);
         if (status !== ProjectStatus.InProgress) {
-          showAlert(`该项目处于${status}状态，无法继续提报产值。`);
+          showAlert(`该项目处于${formatProjectStatusLabel(status)}状态，无法继续提报产值。`);
           return;
         }
         if (rawInputOccupancy.maxAllowedValue <= 0) {
-          showAlert('该矿山产出已满，无法继续提报。');
+          showAlert('该项目产出已满，无法继续提报。');
           return;
         }
       }
@@ -1000,36 +969,12 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     }
 
     const logsToSubmit: ValueCreationLog[] = [];
-    
-    // Preliminary calculation for K-factor
-    const isValueCategory = selectedCategory === RefineCategory.Value;
-    const preCalculated = selectedCollectors.map(c => {
-        const collector = managedUsers.find(u => u.id === c.id);
-        const isHighExpert = collector && (isValueExpert(collector) || isRevenueExpert(collector)); // Simplification for now based on user request
-        const weights = getHedgeWeight(c.id, c.amount);
-        const factor = getFactorForCollector(c.id);
-        
-        let pPre = 0;
-        if (isValueCategory) {
-            pPre = calculateT1PlusValue(c.amount, !!isHighExpert, selectedTier as any, weights.cWeight, weights.b2Weight);
-        } else {
-            pPre = calculateT1PlusRevenue(c.amount, !!isHighExpert, selectedTier as any, weights.cWeight);
-        }
-        return { ...c, pPre };
-    });
 
-    const totalPPre = preCalculated.reduce((sum, c) => sum + c.pPre, 0);
-    const kFactor = (isValueCategory && totalPPre > (getCurrentValueCapacity(selectedResource, hedgeLogs) || 0)) 
-        ? (getCurrentValueCapacity(selectedResource, hedgeLogs) / totalPPre) 
-        : 1.0;
-
+    // SSOT 权重（cClassRatio / b2ClassRatio）与产兑包净值（netValue）在后端对冲/确权权威计算；
+    // 前端提报仅提交原始业务字段，不写入权威权重与本地算出的净值
     selectedCollectors.forEach((c, index) => {
         if (c.amount > 0) {
-            const pre = preCalculated.find(p => p.id === c.id);
-            const netValue = pre ? pre.pPre * kFactor : 0;
             const cCost = getCClassCostForCollector(c.id);
-            const weights = getHedgeWeight(c.id, c.amount);
-            
             const status = AuditStatus.Pending;
             const confirmationType = selectedCategory === RefineCategory.Value ? '联动确权' : '收款确权';
 
@@ -1041,13 +986,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                 category: selectedCategory,
                 type: selectedRefineType as RefineType || RefineType.Enterprise,
                 refineTier: normalizeRefineTier(selectedTier),
-                amount: c.amount,
-                rawAmount: c.rawAmount ?? c.amount,
+                amount: roundMoney(c.amount),
+                rawAmount: roundMoney(c.rawAmount ?? c.amount),
                 dynamicCost: 0,
-                cClassCost: cCost,
-                cClassRatio: weights.cWeight,
-                b2ClassRatio: selectedCategory === RefineCategory.Revenue ? 1 : weights.b2Weight,
-                netValue: netValue,
+                cClassCost: roundMoney(cCost),
                 timestamp: Date.now(),
                 status: status,
                 confirmationType: confirmationType as any,
@@ -1148,48 +1090,12 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     return filteredLogs.slice(start, start + PAGE_SIZE);
   }, [filteredLogs, currentPage, PAGE_SIZE]);
 
-  const getLogRefineFactor = (log: ValueCreationLog, resource?: MiningResource, collector?: User): number => {
-    if (!log) return 0;
-    if (resource) {
-      if (log.category === RefineCategory.Value) {
-        if (resource.refineTypeFactors?.[log.type]?.customValueFactor !== undefined) {
-          return resource.refineTypeFactors[log.type]!.customValueFactor!;
-        } else if (resource.customValueFactor !== undefined) {
-          return resource.customValueFactor;
-        }
-      } else if (log.category === RefineCategory.Revenue) {
-        if (resource.refineTypeFactors?.[log.type]?.customRevenueFactor !== undefined) {
-          return resource.refineTypeFactors[log.type]!.customRevenueFactor!;
-        } else if (resource.customRevenueFactor !== undefined) {
-          return resource.customRevenueFactor;
-        }
-      }
-    }
 
-    const isHighValueExpert = collector ? ((collector.category || '').includes('高产专') || ((collector.secondaryRoles as string[]) || []).includes('高产专')) : false;
-    const isHighRevenueExpert = collector ? ((collector.category || '').includes('高款专') || ((collector.secondaryRoles as string[]) || []).includes('高款专')) : false;
-    const isRevenueSpecialist = collector ? ((collector.category || '').includes('款专') || ((collector.secondaryRoles as string[]) || []).includes('款专')) : false;
-
-    const tier = resolveLogRefineTier(log);
-    if (log.category === RefineCategory.Value) {
-      const coeffs = isHighValueExpert ? TIER_COEFFICIENTS.VALUE_MANAGER : TIER_COEFFICIENTS.VALUE_CHAN;
-      if (tier === 'T1') return coeffs.Enterprise;
-      if (tier === 'T2') return coeffs.Bidding;
-      if (tier === 'T3') return coeffs.SafetyEval;
-      return coeffs.SafetyEval;
-    } else {
-      const coeffs = isHighRevenueExpert ? TIER_COEFFICIENTS.REVENUE_HIGH : isRevenueSpecialist ? TIER_COEFFICIENTS.REVENUE_MID_INITIAL : TIER_COEFFICIENTS.REVENUE_HIGH;
-      if (tier === 'T1') return coeffs.Enterprise;
-      if (tier === 'T2') return coeffs.Bidding;
-      if (tier === 'T3') return coeffs.SafetyEval;
-      return coeffs.SafetyEval;
-    }
-  };
 
 
   const handleDownloadTemplate = () => {
     const templateData = [{
-      '矿山编号': 'R001',
+      '项目编号': 'R001',
       '类别': '收款', // 或 产值
       '业务日期': new Date().toISOString().slice(0, 10),
       '采集主体': '工号或姓名(张三)',
@@ -1257,7 +1163,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     if (failedImportRows.length === 0) return;
     const dataToExport = failedImportRows.map(row => ({
       '行号': row.lineNum,
-      '矿山编号': row.miningId,
+      '项目编号': row.miningId,
       '类别': row.categoryStr,
       '采集主体': row.collectorStr,
       '业务日期': row.businessDateStr,
@@ -1275,7 +1181,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     if (duplicateRows.length === 0) return;
     const dataToExport = duplicateRows.map(row => ({
       '行号': row.lineNum,
-      '矿山编号': row.miningId,
+      '项目编号': row.miningId,
       '类别': row.categoryStr,
       '采集主体': row.collectorStr,
       '业务日期': row.businessDateStr,
@@ -1333,6 +1239,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
       // 落库成功后才合并本地 logs，只写一条汇总系统日志
       onLogSubmit(logsToSubmit, { isImport: true });
       setIsPersistingImport(false);
+      showAlert(`导入成功！已提交 ${logsToSubmit.length} 条待确权记录。`);
       toast.success(`成功导入 ${logsToSubmit.length} 条待确权记录`);
       setPendingImportLogs([]);
       setFailedImportRows([]);
@@ -1441,7 +1348,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
           }
         }
 
-        const miningId = cleanedRow['矿山编号']?.toString().trim() || '';
+        const miningId = (cleanedRow['项目编号'] ?? cleanedRow['矿山编号'])?.toString().trim() || '';
         const categoryStr = cleanedRow['类别']?.toString().trim() || '';
         const rawBusinessDateInput = cleanedRow['业务日期'];
         const collectorStr = cleanedRow['采集主体']?.toString().trim() || '';
@@ -1454,7 +1361,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
 
         // Check required fields
         const missingFields: string[] = [];
-        if (!miningId) missingFields.push('矿山编号');
+        if (!miningId) missingFields.push('项目编号');
         if (!categoryStr) missingFields.push('类别');
         if (rawBusinessDateInput === undefined || rawBusinessDateInput === null || String(rawBusinessDateInput).trim() === '') {
           missingFields.push('业务日期');
@@ -1501,7 +1408,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
             businessDateStr,
             collectorStr,
             rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-            reason: `找不到矿山 [${miningId}]`
+            reason: `找不到项目 [${miningId}]`
           });
           continue;
         }
@@ -1513,7 +1420,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
             businessDateStr,
             collectorStr,
             rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-            reason: `矿山 [${miningId}] 状态不可提报`
+            reason: `项目 [${miningId}] 状态不可提报`
           });
           continue;
         }
@@ -1527,7 +1434,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
             businessDateStr,
             collectorStr,
             rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-            reason: `矿山 [${miningId}] 处于${status}状态`
+            reason: `项目 [${miningId}] 处于${formatProjectStatusLabel(status)}状态`
           });
           continue;
         }
@@ -1554,7 +1461,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
             businessDateStr,
             collectorStr,
             rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-            reason: `矿山产出已满，无法继续提报产值`
+            reason: `项目产出已满，无法继续提报产值`
           });
           continue;
         }
@@ -1589,7 +1496,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                 businessDateStr,
                 collectorStr,
                 rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-                reason: `采集主体不具备该矿山的收款权限`
+                reason: `采集主体不具备该项目的收款权限`
               });
               continue;
            }
@@ -1602,7 +1509,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                 businessDateStr,
                 collectorStr,
                 rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-                reason: `采集主体不具备该矿山的产值权限`
+                reason: `采集主体不具备该项目的产值权限`
               });
               continue;
            }
@@ -1643,62 +1550,12 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
            else refineType = resource.types?.[0] || RefineType.Enterprise;
         }
         
-        let factor = 0;
-        if (category === RefineCategory.Value) {
-          if (refineType && resource.refineTypeFactors?.[refineType]?.customValueFactor !== undefined) factor = resource.refineTypeFactors[refineType]!.customValueFactor;
-          else if (resource.customValueFactor !== undefined) factor = resource.customValueFactor;
-        } else {
-          if (refineType && resource.refineTypeFactors?.[refineType]?.customRevenueFactor !== undefined) factor = resource.refineTypeFactors[refineType]!.customRevenueFactor;
-          else if (resource.customRevenueFactor !== undefined) factor = resource.customRevenueFactor;
-        }
-
-        if (factor === 0) {
-          const isHighValueExpert = (collector.category || '').includes('高产专') || (collector.secondaryRoles || []).includes('高产专');
-          const isHighRevenueExpert = (collector.category || '').includes('高款专') || (collector.secondaryRoles || []).includes('高款专');
-          const vCoeffs = isHighValueExpert ? TIER_COEFFICIENTS.VALUE_MANAGER : TIER_COEFFICIENTS.VALUE_CHAN;
-          const rCoeffs = isHighRevenueExpert ? TIER_COEFFICIENTS.REVENUE_HIGH : TIER_COEFFICIENTS.REVENUE_MID_INITIAL;
-          const tier = normalizeRefineTier(tierStr);
-
-          if (category === RefineCategory.Value) {
-            if (tier === 'T1') factor = vCoeffs.Enterprise;
-            else if (tier === 'T2') factor = vCoeffs.Bidding;
-            else if (tier === 'T3') factor = vCoeffs.SafetyEval;
-            else factor = vCoeffs.OccHealth;
-          } else {
-            if (tier === 'T1') factor = rCoeffs.Enterprise;
-            else if (tier === 'T2') factor = rCoeffs.Bidding;
-            else if (tier === 'T3') factor = rCoeffs.SafetyEval;
-            else factor = rCoeffs.SafetyEval;
-          }
-        }
-
-        const hedgeInfo = calculateHedgeCapacitiesAndWeights(resource, hedgeLogs);
-        const cWeight = hedgeInfo.cWeightRev;
-        const b2Weight = hedgeInfo.b2Weight;
+        const serverWeights = resolveServerWeights(resource);
+        const cWeight = serverWeights.cWeight ?? 1;
+        const b2Weight = serverWeights.b2Weight ?? 1;
 
         const isHighExpert = isValueExpert(collector) || isRevenueExpert(collector);
-        const initialNetAmount = importNetAmount(rawAmount, category);
-        let pPre = 0;
-        if (category === RefineCategory.Value) {
-            pPre = calculateT1PlusValue(initialNetAmount, !!isHighExpert, tierStr as any, cWeight, b2Weight);
-        } else {
-            pPre = calculateT1PlusRevenue(initialNetAmount, !!isHighExpert, tierStr as any, cWeight);
-        }
-        
-        const currentCap = getCurrentValueCapacity(resource, hedgeLogs) || 0;
-        const kFactor = (category === RefineCategory.Value && pPre > currentCap)
-           ? (currentCap / pPre)
-           : 1.0;
-        
-        const netValue = pPre * kFactor;
-
-        let cClassCostStr = '';
-        if (collector.category) {
-          const parts = collector.category.split('/');
-          cClassCostStr = parts[parts.length - 1] || 'C0';
-        } else {
-          cClassCostStr = 'C0';
-        }
+        const initialNetAmount = roundMoney(importNetAmount(rawAmount, category));
 
         if (!miningTotalMap.has(miningId)) {
             miningTotalMap.set(miningId, { [RefineCategory.Value]: 0, [RefineCategory.Revenue]: 0 });
@@ -1715,13 +1572,14 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                   businessDateStr,
                   collectorStr,
                   rawAmountStr: isNaN(rawAmount) ? '-' : formatMoney(Math.round(rawAmount)),
-                  reason: `矿山 [${miningId}] 本月外派额度不足`
+                  reason: `项目 [${miningId}] 本月外派额度不足`
                 });
                 miningTotalMap.get(miningId)![category] -= Math.round(rawAmount);
                 continue;
             }
         }
 
+        // SSOT 权重（cClassRatio / b2ClassRatio）与产兑包净值（netValue）在后端对冲/确权权威计算，导入 payload 不下发权威值
         const logPayload: ValueCreationLog = {
           id: `${category === RefineCategory.Revenue ? 'J' : 'M'}${(Date.now() % 100000000 + lineNum).toString().padStart(8, '0')}`,
           batchId: newBatchId,
@@ -1732,12 +1590,9 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
           type: refineType,
           refineTier: normalizeRefineTier(tierStr),
           amount: initialNetAmount,
-          rawAmount: rawAmount,
+          rawAmount: roundMoney(rawAmount),
           dynamicCost: 0,
-          cClassCost: getCClassCostForCollector(collector.id),
-          cClassRatio: cWeight,
-          b2ClassRatio: category === RefineCategory.Revenue ? 1 : b2Weight,
-          netValue: netValue,
+          cClassCost: roundMoney(getCClassCostForCollector(collector.id)),
           timestamp: Date.now(),
           status: AuditStatus.Pending,
           confirmationType: (category === RefineCategory.Value ? '联动确权' : '收款确权') as any,
@@ -1850,23 +1705,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
 
         for (let idx = 0; idx < groupRows.length; idx++) {
           const r = groupRows[idx];
-          const finalAmount = allocatedAmounts[idx];
+          const finalAmount = roundMoney(allocatedAmounts[idx]);
 
-          // 重新计算与 finalAmount 对应的确权指标与 netValue
-          let pPre = 0;
-          if (r.category === RefineCategory.Value) {
-            pPre = calculateT1PlusValue(finalAmount, !!r.isHighExpert, r.tierStr as any, r.cWeight, r.b2Weight);
-          } else {
-            pPre = calculateT1PlusRevenue(finalAmount, !!r.isHighExpert, r.tierStr as any, r.cWeight);
-          }
-          const currentCap = getCurrentValueCapacity(r.resource, hedgeLogs) || 0;
-          const kFactor = (r.category === RefineCategory.Value && pPre > currentCap)
-             ? (currentCap / pPre)
-             : 1.0;
-          const netValue = pPre * kFactor;
-
+          // SSOT 权重与产兑包净值在后端对冲/确权计算，此处仅写入残差归集后的取整 amount
           r.logPayload.amount = finalAmount;
-          r.logPayload.netValue = netValue;
           logsToSubmit.push(r.logPayload);
         }
       }
@@ -1897,42 +1739,15 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
     const dataToExport = filteredLogs.map(log => {
       const collector = resolveCollector(log.recordedCollectorId, allUsers);
       const resource = resources.find(r => r.id === log.miningId);
-      
-      let fallbackCWeight = 1;
-      let fallbackB2Weight = 1;
-      if (resource) {
-        const hInfo = calculateHedgeCapacitiesAndWeights(resource, hedgeLogs);
-        fallbackCWeight = hInfo.cWeightRev;
-        fallbackB2Weight = hInfo.b2Weight;
-      }
-      const cWeight = (log.cClassRatio !== undefined && log.cClassRatio !== null) ? Number(log.cClassRatio) : fallbackCWeight;
-      const b2Weight = (log.b2ClassRatio !== undefined && log.b2ClassRatio !== null) ? Number(log.b2ClassRatio) : fallbackB2Weight;
-      const factor = getLogRefineFactor(log, resource, collector);
-      const rawAmount = log.rawAmount || log.amount || 0;
+      const { cWeight, b2Weight } = resolveServerWeights(resource, log);
+      const storedNet = resolveLogPackageNet(log);
 
-      let valuePackageDisplay = '—';
-      let revenuePackageDisplay = '—';
-
-      if (log.category === RefineCategory.Value) {
-        const preHedge = rawAmount * factor;
-        const postHedge = preHedge * cWeight * b2Weight;
-        const hasHedge = cWeight < 1 || b2Weight < 1;
-        valuePackageDisplay = hasHedge
-          ? `${formatMoney(preHedge)} → ${formatMoney(postHedge)}`
-          : `${formatMoney(postHedge)}`;
-      } else if (log.category === RefineCategory.Revenue) {
-        const preHedge = calculateInjectedAmount(log) * factor;
-        const postHedge = preHedge * cWeight;
-        const hasHedge = cWeight < 1;
-        revenuePackageDisplay = hasHedge
-          ? `${formatMoney(preHedge)} → ${formatMoney(postHedge)}`
-          : `${formatMoney(postHedge)}`;
-      }
-
+      const valuePackageDisplay = log.category === RefineCategory.Value ? formatMoney(storedNet) : '—';
+      const revenuePackageDisplay = log.category === RefineCategory.Revenue ? formatMoney(storedNet) : '—';
       const displayInjection = calculateInjectedAmount(log);
 
       return {
-        '矿山编号': log.miningId,
+        '项目编号': log.miningId,
         '类别': log.category === RefineCategory.Revenue ? '收款' : '产值',
         '编号': log.id,
         '业务日期': resolveLogBusinessDate(log),
@@ -1942,8 +1757,8 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
         '确权类型': formatConfirmationType(log),
         '输入数值': getRawInputAmount(log),
         '注入积分': displayInjection,
-        'C权': cWeight < 0.8 ? `${cWeight.toFixed(4)} (低)` : cWeight.toFixed(4),
-        'B2权': log.category === RefineCategory.Revenue ? '—' : b2Weight.toFixed(4),
+        'C权': cWeight !== undefined ? (cWeight < 0.8 ? `${cWeight.toFixed(4)} (低)` : cWeight.toFixed(4)) : '—',
+        'B2权': log.category === RefineCategory.Revenue ? '—' : (b2Weight !== undefined ? b2Weight.toFixed(4) : '—'),
         '产兑包': valuePackageDisplay,
         '收款包': revenuePackageDisplay,
         '确权日期': log.confirmedAt ? new Date(log.confirmedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '-',
@@ -1971,15 +1786,12 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
   return (
     <div className="w-full space-y-4 md:space-y-6 lg:space-y-8 animate-in fade-in duration-500 pb-6">
       <AuditModal isOpen={isAuditOpen} onClose={() => setIsAuditOpen(false)} onConfirm={confirmSubmit} data={auditData} />
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-200 pb-3 gap-4">
-        <div className="flex items-center gap-3">
-          <h3 className="text-base md:text-lg font-bold text-slate-800">价值创造申报</h3>
-        </div>
-        <span className="text-xs text-slate-500 font-medium self-start sm:self-center">终端：{user.name}</span>
-      </div>
 
       {/* 申报区 */}
-      <Card title={`提交提炼${t('value_audit', '价值确权')}`} noPadding>
+      <Card
+        headerAction={<span className="text-xs text-slate-500 font-medium">当前终端：{user.name}</span>}
+        noPadding
+      >
         <form onSubmit={handleSubmit} className="p-4 md:p-6 space-y-4 md:space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-5">
             {/* 第 1 行 - 左：采集主体 */}
@@ -2101,106 +1913,31 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
               )}
             </div>
 
-            {/* 第 2 行：矿山编号 (整行 col-span-1 sm:col-span-2 lg:col-span-4) */}
+            {/* 第 2 行：项目编号 (整行 col-span-1 sm:col-span-2 lg:col-span-4) */}
             <div className="flex flex-col space-y-1.5 col-span-1 sm:col-span-2 lg:col-span-4 relative">
               <label className="text-xs font-medium text-slate-600 flex items-center h-4">
-                矿山编号 <span className="text-rose-500 ml-1 font-bold">*</span>
+                项目编号 <span className="text-rose-500 ml-1 font-bold">*</span>
               </label>
-              <div className="flex flex-col space-y-2 relative mining-dropdown-container">
-                <input type="text" name="selectedMiningId" value={selectedMiningId} required onChange={() => {}} className="sr-only" tabIndex={-1} />
-                <button
-                  type="button"
-                  onClick={() => setIsMiningDropdownOpen(prev => !prev)}
-                  className={`w-full bg-white border ${availableResources.length === 0 ? 'border-rose-300' : 'border-slate-200'} rounded-md px-3 py-2 text-[13px] outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 transition-all font-bold text-slate-800 h-10 cursor-pointer flex items-center justify-between text-left`}
-                >
-                  <div className="flex items-center text-left truncate space-x-1.5">
-                    {selectedMiningId && selectedResource ? (() => {
-                      const st = deriveProjectStatus(selectedResource).status;
-                      const tt = selectedCategory === RefineCategory.Value ? '产值' : '收款';
-                      const rem = (selectedResource.description || (selectedResource as any).remark || (selectedResource as any).remarks || '').trim();
-                      return (
-                        <>
-                          <span className="font-bold shrink-0">{selectedResource.id}</span>
-                          <span className="text-slate-400">|</span>
-                          <span className="shrink-0">{tt}</span>
-                          <span className="text-slate-400">|</span>
-                          <span className="shrink-0">{st}</span>
-                          <span className="text-slate-400">|</span>
-                          {rem ? (
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-600 border border-blue-200/60 truncate">
-                              {rem}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
-                        </>
-                      );
-                    })() : (
-                      <span className="text-slate-400 font-normal">
-                        {availableResources.length === 0 ? '暂无可用矿山' : '请选择矿山编号...'}
-                      </span>
-                    )}
-                  </div>
-                  <span className="text-slate-400 text-xs">▼</span>
-                </button>
-
-                {isMiningDropdownOpen && (
-                  <div className="absolute top-full left-0 right-0 mt-1 z-50 bg-white border border-slate-200 rounded-md shadow-xl max-h-60 overflow-y-auto divide-y divide-slate-100">
-                    {availableResources.length === 0 ? (
-                      <div className="px-3 py-3 text-xs text-slate-400 text-center">暂无可用矿山</div>
-                    ) : (
-                      availableResources.map(r => {
-                        const { status } = deriveProjectStatus(r);
-                        const rOcc = calculateRawInputMineralOccupancy(r, logs);
-                        const unitRemaining = selectedCategory === RefineCategory.Value ? rOcc.maxAllowedValue : rOcc.maxAllowedRevenue;
-                        const typeTag = selectedCategory === RefineCategory.Value ? '产值' : '收款';
-                        const isFull = unitRemaining <= 0 && status === ProjectStatus.InProgress;
-                        const remark = (r.description || (r as any).remark || (r as any).remarks || '').trim();
-
-                        return (
-                          <div 
-                            key={r.id}
-                            onClick={() => {
-                              if (isFull) return;
-                              setSelectedMiningId(r.id);
-                              setMiningSearchTerm('');
-                              setIsMiningDropdownOpen(false);
-                            }}
-                            className={`px-3 py-2 text-[13px] flex items-center justify-between cursor-pointer hover:bg-slate-50 transition-colors ${selectedMiningId === r.id ? 'bg-blue-50/60 font-bold text-blue-900' : 'text-slate-800'} ${isFull ? 'opacity-50 cursor-not-allowed bg-slate-100' : ''}`}
-                          >
-                            <div className="flex items-center text-left truncate space-x-1.5">
-                              <span className="font-bold shrink-0">{r.id}</span>
-                              <span className="text-slate-400">|</span>
-                              <span className="shrink-0">{typeTag}</span>
-                              <span className="text-slate-400">|</span>
-                              <span className="shrink-0">{status}</span>
-                              {isFull ? (
-                                <span className="text-rose-500 text-[11px] font-bold ml-1 shrink-0">[已满]</span>
-                              ) : null}
-                              <span className="text-slate-400">|</span>
-                              {remark ? (
-                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-600 border border-blue-200/60 truncate">
-                                  {remark}
-                                </span>
-                              ) : (
-                                <span className="text-slate-400">—</span>
-                              )}
-                            </div>
-                            {selectedMiningId === r.id && (
-                              <span className="text-blue-600 text-xs font-bold">✓</span>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
+              <div className="flex flex-col space-y-2 relative">
+                <MiningIdSelect
+                  resources={availableResources}
+                  value={selectedMiningId}
+                  onChange={setSelectedMiningId}
+                  track={selectedCategory}
+                  logs={logs}
+                  required
+                  name="selectedMiningId"
+                  placeholder="请选择项目编号..."
+                  emptyPlaceholder="暂无可用项目"
+                  showQuickLocate
+                  errorBorder={availableResources.length === 0}
+                />
 
                 {!selectedMiningId && (
                   <p className="text-xs text-slate-400 mt-1">
                     {availableResources.length === 0 
-                      ? "当前主体暂无可用矿山，请先确认主体或经营单元。" 
-                      : "请先选择对应的矿山编号以完成价值申报。"}
+                      ? "当前主体暂无可用项目，请先确认主体或经营单元。" 
+                      : "请先选择对应的项目编号以完成价值申报。"}
                   </p>
                 )}
                 {selectedMiningId && selectedResource && (() => {
@@ -2256,8 +1993,13 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                             <span className="font-mono text-slate-700">{formatMoney(hedgeInfo.C)} / {formatMoney(hedgeInfo.B2)}</span>
                           </div>
                           <div className="flex justify-between">
-                            <span>实时对冲权 (C权 / B2权)</span>
-                            <span className="font-mono text-slate-700">{hedgeInfo.cWeightRev.toFixed(4)} / {hedgeInfo.b2Weight.toFixed(4)}</span>
+                            <span>服务端对冲权 (C权 / B2权)</span>
+                            <span className="font-mono text-slate-700">
+                              {(() => {
+                                const w = resolveServerWeights(selectedResource);
+                                return `${w.cWeight !== undefined ? w.cWeight.toFixed(4) : '—'} / ${w.b2Weight !== undefined ? w.b2Weight.toFixed(4) : '—'}`;
+                              })()}
+                            </span>
                           </div>
                           <div className="flex justify-between">
                             <span>本单元已注入累计</span>
@@ -2276,49 +2018,6 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                     </div>
                   );
                 })()}
-                <div className="flex items-center gap-2 w-full pt-0.5">
-                  <input 
-                    type="text" 
-                    placeholder="按编号快速定位..." 
-                    title="输入矿山编号进行快速定位"
-                    value={miningSearchTerm}
-                    onChange={(e) => setMiningSearchTerm(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        const term = miningSearchTerm;
-                        if ((term || '').trim() === '') return;
-                        const match = availableResources.find(r => 
-                          r.id?.toLowerCase().includes((term || '').toLowerCase())
-                        );
-                        if (match) {
-                          setSelectedMiningId(match.id);
-                        } else {
-                          toast.error('未找到对应矿山编号');
-                        }
-                      }
-                    }}
-                    className="flex-1 min-w-[120px] bg-slate-50/70 border border-slate-200 rounded px-2.5 py-1 text-xs outline-none focus:bg-white focus:border-slate-400 transition-all text-slate-700 h-8"
-                  />
-                  <button 
-                    type="button"
-                    onClick={() => {
-                      const term = miningSearchTerm;
-                      if ((term || '').trim() === '') return;
-                      const match = availableResources.find(r =>  
-                        r.id?.toLowerCase().includes((term || '').toLowerCase())
-                      );
-                      if (match) {
-                        setSelectedMiningId(match.id);
-                      } else {
-                        toast.error('未找到对应矿山编号');
-                      }
-                    }}
-                    className="h-8 px-2.5 bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200 rounded text-xs font-medium transition-colors whitespace-nowrap flex items-center shrink-0"
-                  >
-                    定位
-                  </button>
-                </div>
               </div>
             </div>
 
@@ -2409,23 +2108,29 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
 
           </div>
 
-          {/* 第二行：矿山资源进度条 */}
+          {/* 第二行：项目合同初限录入占用进度（与服务端联动可转额度 UI 独立分离） */}
           {selectedResource && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 md:gap-8 bg-slate-50/50 p-4 rounded-sm border border-slate-100">
-               <ProgressBar 
-                 label={`${t('revenue', '收款')}${t('mining_resource', '矿山资源')}进度`} 
-                 subLabel={rawInputOccupancy.maxAllowedRevenue <= 0 ? '已采集（还可录 0）' : `${formatMoney(rawInputOccupancy.revenue.totalOccupancy)} / ${formatMoney(rawInputOccupancy.initialRevenue)}（还可录 ${formatMoney(rawInputOccupancy.maxAllowedRevenue)}）`}
-                 value={Math.min(rawInputOccupancy.revenue.totalOccupancy, rawInputOccupancy.initialRevenue)}
-                 max={rawInputOccupancy.initialRevenue}
-                 color="bg-blue-600"
-               />
-               <ProgressBar 
-                 label={`${t('production_value', '产值')}${t('mining_resource', '矿山资源')}进度`} 
-                 subLabel={rawInputOccupancy.maxAllowedValue <= 0 ? '已采集（还可录 0）' : `${formatMoney(rawInputOccupancy.value.totalOccupancy)} / ${formatMoney(rawInputOccupancy.initialValue)}（还可录 ${formatMoney(rawInputOccupancy.maxAllowedValue)}）`}
-                 value={Math.min(rawInputOccupancy.value.totalOccupancy, rawInputOccupancy.initialValue)}
-                 max={rawInputOccupancy.initialValue}
-                 color="bg-slate-700"
-               />
+            <div className="bg-slate-50/50 p-4 rounded-sm border border-slate-100 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span className="font-semibold text-slate-600">合同初限录入占用进度</span>
+                <span>仅反映录入占比与最高可提炼量，非服务端联动可转额度</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 md:gap-8">
+                <ProgressBar 
+                  label={`${t('revenue', '收款')}${t('mining_resource', '项目资源')}录入进度`} 
+                  subLabel={rawInputOccupancy.maxAllowedRevenue <= 0 ? '已采集（还可录 0）' : `${formatMoney(rawInputOccupancy.revenue.totalOccupancy)} / ${formatMoney(rawInputOccupancy.initialRevenue)}（还可录 ${formatMoney(rawInputOccupancy.maxAllowedRevenue)}）`}
+                  value={Math.min(rawInputOccupancy.revenue.totalOccupancy, rawInputOccupancy.initialRevenue)}
+                  max={rawInputOccupancy.initialRevenue}
+                  color="bg-blue-600"
+                />
+                <ProgressBar 
+                  label={`${t('production_value', '产值')}${t('mining_resource', '项目资源')}录入进度`} 
+                  subLabel={rawInputOccupancy.maxAllowedValue <= 0 ? '已采集（还可录 0）' : `${formatMoney(rawInputOccupancy.value.totalOccupancy)} / ${formatMoney(rawInputOccupancy.initialValue)}（还可录 ${formatMoney(rawInputOccupancy.maxAllowedValue)}）`}
+                  value={Math.min(rawInputOccupancy.value.totalOccupancy, rawInputOccupancy.initialValue)}
+                  max={rawInputOccupancy.initialValue}
+                  color="bg-slate-700"
+                />
+              </div>
             </div>
           )}
 
@@ -2569,9 +2274,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                       <div className="relative">
                         <input
                           type="text"
-                          value={formatMoney(calculateNetValueForCollector(c.id, c.amount))}
+                          value="待确权写回"
                           readOnly
-                          className="w-full border border-slate-200 bg-slate-50 rounded-sm px-2 py-1.5 text-sm font-bold font-mono outline-none cursor-not-allowed h-10 text-slate-800"
+                          title="提报仅送原始输入，净值由服务端确权接口写回"
+                          className="w-full border border-slate-200 bg-slate-50 rounded-sm px-2 py-1.5 text-xs font-medium outline-none cursor-not-allowed min-h-10 text-slate-500"
                         />
                       </div>
                     </div>
@@ -2580,50 +2286,147 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
               });
             })()}
 
-            {selectedCategory === RefineCategory.Value && selectedResource && selectedCollectors.length > 0 && (() => {
+            {selectedCategory === RefineCategory.Value && selectedResource && (() => {
               const totalInput = selectedCollectors.reduce((sum, c) => sum + c.amount, 0);
-              const currentPending = mineralOccupancy.pendingValue;
-              const currentConfirmed = mineralOccupancy.confirmedValue;
-              const totalPending = currentPending + totalInput;
-              const capacityRemaining = getCurrentRevenueCapacity(selectedResource, hedgeLogs) - currentConfirmed;
-              const revenueBasedLimit = Math.max(0, mineralOccupancy.confirmedRevenue - currentConfirmed);
-              const conversionAmount = capacityRemaining <= 0 ? 0 : Math.min(totalPending, revenueBasedLimit);
-              const finalPending = totalPending - conversionAmount;
-              const finalConfirmed = currentConfirmed + conversionAmount;
-              const remainingUnconfirmed = Math.max(0, getCurrentValueCapacity(selectedResource, hedgeLogs) - finalConfirmed - finalPending);
-              const confirmationRate = Math.round((finalConfirmed / (getCurrentValueCapacity(selectedResource, hedgeLogs) || 1)) * 100);
+              const linkageResult = linkageResultsByMiningId[selectedResource.id];
+              const serverMeta = linkageResult?.meta ?? selectedResource.linkageMeta;
+              const skipReason = linkageResult?.skipReason ?? serverMeta?.skipReason ?? null;
+              const linkedCount = linkageResult?.linkedCount;
+              const linkageErr = linkageErrorByMiningId[selectedResource.id];
+              const isLinkageLoading = linkageLoadingId === selectedResource.id;
+
+              const confirmedRevenueVal =
+                typeof serverMeta?.confirmedRevenue === 'number'
+                  ? serverMeta.confirmedRevenue
+                  : undefined;
+              const confirmedValueVal =
+                typeof serverMeta?.confirmedValue === 'number'
+                  ? serverMeta.confirmedValue
+                  : undefined;
+              const pendingPoolVal =
+                typeof serverMeta?.pendingPool === 'number'
+                  ? serverMeta.pendingPool
+                  : (typeof serverMeta?.pendingValueSum === 'number' ? serverMeta.pendingValueSum : undefined);
+              const actualConvertVal =
+                typeof serverMeta?.actualAmountToConvert === 'number'
+                  ? serverMeta.actualAmountToConvert
+                  : undefined;
+
+              const isNormalSuspended =
+                (actualConvertVal !== undefined && actualConvertVal <= 0.01) ||
+                (actualConvertVal === undefined && Boolean(skipReason));
+
+              const handleTriggerLinkage = async () => {
+                if (!onRunMineralLinkage || isLinkageLoading) return;
+                const miningId = selectedResource.id;
+                setLinkageLoadingId(miningId);
+                setLinkageErrorByMiningId(prev => {
+                  if (!prev[miningId]) return prev;
+                  const next = { ...prev };
+                  delete next[miningId];
+                  return next;
+                });
+                try {
+                  const res = await onRunMineralLinkage(miningId);
+                  const count = res?.linkedCount ?? (Array.isArray(res?.linkedLogs) ? res.linkedLogs.length : 0);
+                  const converted = res?.meta?.actualAmountToConvert ?? 0;
+                  if (count > 0 || converted > 0.01) {
+                    toast.success(`服务端联动完成：转换 ${count} 笔，联动增量 ${formatMoney(Math.round(converted))}`);
+                  } else {
+                    const reasonText = res?.skipReason || res?.meta?.skipReason;
+                    toast.info(`当前无可转额度（正常挂起）${reasonText ? `：${reasonText}` : ''}`);
+                  }
+                } catch (err: any) {
+                  const msg = sanitizeErrorMessage(err?.message || '服务端联动接口请求失败');
+                  setLinkageErrorByMiningId(prev => ({ ...prev, [miningId]: msg }));
+                  toast.error(`联动请求失败：${msg}`);
+                } finally {
+                  setLinkageLoadingId(null);
+                }
+              };
 
               return (
                 <div className="bg-slate-50 p-4 rounded-sm border border-slate-200 mt-2 space-y-3">
-                  <div className="flex justify-between items-center">
-                    <p className="text-xs font-semibold text-slate-700">{t('mining_resource', '矿山资源')}{t('status_confirmed', '确权')}预览</p>
-                    <span className="text-xs text-slate-500">产当：{formatMoney(getCurrentValueCapacity(selectedResource, hedgeLogs))} · 预计确权率：{confirmationRate}%</span>
+                  <div className="flex flex-wrap justify-between items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs font-semibold text-slate-700">
+                        服务端联动确权状态（全项目口径 F.1）
+                      </p>
+                      <span className="text-[11px] text-slate-500">
+                        仅展示服务端 meta 返回结果，不进行本地重算
+                      </span>
+                    </div>
+                    {onRunMineralLinkage && (
+                      <button
+                        type="button"
+                        onClick={handleTriggerLinkage}
+                        disabled={isLinkageLoading}
+                        className="px-3 py-1.5 min-h-[30px] rounded bg-slate-900 hover:bg-blue-600 text-white text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        {isLinkageLoading ? '同步联动中…' : '补跑 / 同步服务端联动'}
+                      </button>
+                    )}
                   </div>
-                  
+
+                  {linkageErr ? (
+                    <div className="p-2.5 rounded border border-rose-200 bg-rose-50 text-xs text-rose-700 font-medium">
+                      接口异常（非正常挂起）：{linkageErr}
+                    </div>
+                  ) : isNormalSuspended ? (
+                    <div className="p-2.5 rounded border border-amber-200 bg-amber-50/70 text-xs text-amber-800 font-medium">
+                      正常挂起（服务端无可转额度）
+                      {skipReason ? `：${skipReason}` : '：当前无可用联动额度，待收款确权释放后由服务端自动联动。'}
+                    </div>
+                  ) : actualConvertVal !== undefined && actualConvertVal > 0.01 ? (
+                    <div className="p-2.5 rounded border border-emerald-200 bg-emerald-50/70 text-xs text-emerald-800 font-medium">
+                      服务端联动增量：{formatMoney(Math.round(actualConvertVal))}
+                      {typeof linkedCount === 'number' ? `（已联动 ${linkedCount} 笔）` : ''}
+                    </div>
+                  ) : (
+                    <div className="p-2.5 rounded border border-slate-200 bg-white text-xs text-slate-600">
+                      产值提报将先以「待确权 · 联动确权」提交至服务端，有额度时由服务端按全项目 F.1 口径自动确权；如需查看最新服务端联动明细或补跑，请点击右侧按钮。
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="bg-white p-2.5 rounded border border-slate-200">
-                      <p className="text-[11px] text-slate-500 mb-1">当前已确权</p>
-                      <p className="text-sm font-bold text-slate-800 font-mono">{formatMoney(currentConfirmed)}</p>
-                    </div>
-                    <div className="bg-white p-2.5 rounded border border-slate-200">
-                      <p className="text-[11px] text-slate-500 mb-1">预计已确权</p>
-                      <p className="text-sm font-bold text-blue-600 font-mono">
-                        {formatMoney(finalConfirmed)}
-                      </p>
-                    </div>
-                    <div className="bg-white p-2.5 rounded border border-slate-200 flex flex-col justify-center">
-                      <p className="text-[11px] text-slate-500 mb-1">预计待确权</p>
+                      <p className="text-[11px] text-slate-500 mb-1">全项目已确权收款（服务端）</p>
                       <p className="text-sm font-bold text-slate-800 font-mono">
-                        {formatMoney(finalPending)}
+                        {confirmedRevenueVal !== undefined ? formatMoney(Math.round(confirmedRevenueVal)) : '—'}
                       </p>
                     </div>
                     <div className="bg-white p-2.5 rounded border border-slate-200">
-                      <p className="text-[11px] text-slate-500 mb-1">剩余未确权</p>
-                      <p className="text-sm font-bold text-slate-600 font-mono">
-                        {formatMoney(remainingUnconfirmed)}
+                      <p className="text-[11px] text-slate-500 mb-1">全项目已确权产值（服务端）</p>
+                      <p className="text-sm font-bold text-slate-800 font-mono">
+                        {confirmedValueVal !== undefined ? formatMoney(Math.round(confirmedValueVal)) : '—'}
+                      </p>
+                    </div>
+                    <div className="bg-white p-2.5 rounded border border-slate-200">
+                      <p className="text-[11px] text-slate-500 mb-1">待联动池（服务端）</p>
+                      <p className="text-sm font-bold text-slate-800 font-mono">
+                        {pendingPoolVal !== undefined ? formatMoney(Math.round(pendingPoolVal)) : '—'}
+                      </p>
+                    </div>
+                    <div className="bg-white p-2.5 rounded border border-slate-200">
+                      <p className="text-[11px] text-slate-500 mb-1">可转额度 / 联动增量</p>
+                      <p
+                        title={skipReason || undefined}
+                        className={`text-sm font-bold font-mono truncate ${actualConvertVal && actualConvertVal > 0.01 ? 'text-blue-600' : 'text-slate-600'}`}
+                      >
+                        {actualConvertVal !== undefined
+                          ? formatMoney(Math.round(actualConvertVal))
+                          : (skipReason ? `0 (${skipReason})` : '待同步')}
                       </p>
                     </div>
                   </div>
+
+                  {totalInput > 0 && (
+                    <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-[11px] text-slate-500 pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-700 font-medium">
+                        本次拟提报产值：<strong className="font-mono">{formatMoney(totalInput)}</strong>（提交时为待确权 · 联动确权）
+                      </span>
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -2635,50 +2438,9 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                     <p className="text-[11px] font-medium text-slate-500">总注入积分</p>
                     <p className="text-lg font-bold text-slate-900 font-mono">{formatMoney(selectedCollectors.reduce((sum, c) => sum + c.amount, 0))}</p>
                   </div>
-                  <div className="text-center px-4 py-2 bg-slate-50 rounded-sm border border-slate-200 relative group">
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {(() => {
-                        if (selectedCollectors.length > 0) {
-                          const firstUser = managedUsers.find(u => u.id === selectedCollectors[0].id);
-                          if (firstUser && isValueExpert(firstUser)) return '总产兑包';
-                          if (firstUser && isRevenueExpert(firstUser)) return '总收款包';
-                        }
-                        return '总收款包/产兑包';
-                      })()}
-                    </p>
-                    <p className="text-lg font-bold text-blue-600 font-mono">+{formatMoney(totalNetValue)}</p>
-                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-4 py-2 bg-slate-900 border border-slate-700 text-white text-[9px] font-bold rounded-lg shadow-2xl opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none z-20">
-                      <div className="space-y-1">
-                        <p className="border-b border-slate-700 pb-1 text-blue-400">核算路径分析</p>
-                        <p>基础公式：注入积分 * 提炼权重</p>
-                        {hasCustomFactor ? (
-                          <div className="text-emerald-400 flex items-center">
-                            <span className="mr-1 inline-block w-2 h-2 bg-emerald-500 rounded-full flex-shrink-0"></span>
-                            <span>使用{isRefineTypeCustomFactor ? '专属协议' : '全局协议'}: {
-                              (() => {
-                                if (selectedCategory === RefineCategory.Value) {
-                                  if (selectedRefineType && selectedResource!.refineTypeFactors?.[selectedRefineType as RefineType]?.customValueFactor !== undefined) {
-                                    return `${(selectedResource!.refineTypeFactors[selectedRefineType as RefineType]!.customValueFactor! * 100).toFixed(0)}%`;
-                                  }
-                                  return `${(selectedResource!.customValueFactor! * 100).toFixed(0)}%`;
-                                } else {
-                                  if (selectedRefineType && selectedResource!.refineTypeFactors?.[selectedRefineType as RefineType]?.customRevenueFactor !== undefined) {
-                                    return `${(selectedResource!.refineTypeFactors[selectedRefineType as RefineType]!.customRevenueFactor! * 100).toFixed(0)}%`;
-                                  }
-                                  return `${(selectedResource!.customRevenueFactor! * 100).toFixed(0)}%`;
-                                }
-                              })()
-                            }</span>
-                          </div>
-                        ) : (
-                          <div className="space-y-1">
-                            <p className="text-slate-400 italic">使用系统默认提炼结算方式：{tierDisplayMap[selectedTier]?.name || `${selectedTier}类`}</p>
-                            <p className="text-[10px] text-slate-500 font-mono">({tierDisplayMap[selectedTier]?.desc})</p>
-                          </div>
-                        )}
-                        {selectedCategory === RefineCategory.Revenue && <p className="text-rose-400">叠加：C类对冲权重</p>}
-                      </div>
-                    </div>
+                  <div className="text-center px-4 py-2 bg-slate-50 rounded-sm border border-slate-200">
+                    <p className="text-[11px] font-medium text-slate-500">净值口径</p>
+                    <p className="text-sm font-bold text-slate-700 mt-0.5">待确权（由服务端写回）</p>
                   </div>
                 </div>
                 <button 
@@ -2773,7 +2535,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
           <div className="border-b border-slate-200 pb-2">
             <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
               {UI_LABELS.VALUE_FLOW} <span className="text-xs font-medium text-slate-500 px-2 py-0.5 bg-slate-100 rounded">
-                {selectedResource ? `矿山: ${selectedResource.id}` : '系统累计'}
+                {selectedResource ? `项目: ${selectedResource.id}` : '系统累计'}
               </span>
             </h4>
           </div>
@@ -2801,7 +2563,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                   <p className="text-xs font-bold text-slate-600 font-mono">{formatMoney(quadrantData.revenue.unconfirmed)}</p>
                 </div>
                 <div className="bg-white p-3.5 rounded-sm border border-slate-200 text-center">
-                  <p className="text-[11px] font-medium text-slate-500 mb-1">{UI_LABELS.MINED}</p>
+                  <p className="text-[11px] font-medium text-slate-500 mb-1">{UI_LABELS.APPROVED}</p>
                   <p className="text-xs font-bold text-blue-600 font-mono">{formatMoney(quadrantData.revenue.mined)}</p>
                 </div>
               </div>
@@ -2830,7 +2592,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                   <p className="text-xs font-bold text-slate-600 font-mono">{formatMoney(quadrantData.value.unconfirmed)}</p>
                 </div>
                 <div className="bg-white p-3.5 rounded-sm border border-slate-200 text-center">
-                  <p className="text-[11px] font-medium text-slate-500 mb-1">{UI_LABELS.MINED}</p>
+                  <p className="text-[11px] font-medium text-slate-500 mb-1">{UI_LABELS.APPROVED}</p>
                   <p className="text-xs font-bold text-blue-600 font-mono">{formatMoney(quadrantData.value.mined)}</p>
                 </div>
               </div>
@@ -2871,30 +2633,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
             if (!log) return null;
             const collector = resolveCollector(log.recordedCollectorId, allUsers);
             const resource = resources.find(r => r.id === log.miningId);
-            
-            let fallbackCWeight = 1;
-            let fallbackB2Weight = 1;
-            if (resource) {
-              const hInfo = calculateHedgeCapacitiesAndWeights(resource, hedgeLogs);
-              fallbackCWeight = hInfo.cWeightRev;
-              fallbackB2Weight = hInfo.b2Weight;
-            }
-            const cWeight = (log.cClassRatio !== undefined && log.cClassRatio !== null) ? Number(log.cClassRatio) : fallbackCWeight;
-            const b2Weight = (log.b2ClassRatio !== undefined && log.b2ClassRatio !== null) ? Number(log.b2ClassRatio) : fallbackB2Weight;
-            const factor = getLogRefineFactor(log, resource, collector);
-            const rawAmount = log.rawAmount || log.amount || 0;
-
+            const { cWeight, b2Weight } = resolveServerWeights(resource, log);
             const isValueLine = log.category === RefineCategory.Value;
             const isRevenueLine = log.category === RefineCategory.Revenue;
-
-            const valPreHedge = rawAmount * factor;
-            const valPostHedge = valPreHedge * cWeight * b2Weight;
-            const valHasHedge = cWeight < 1 || b2Weight < 1;
-
-            const revPreHedge = calculateInjectedAmount(log) * factor;
-            const revPostHedge = revPreHedge * cWeight;
-            const revHasHedge = cWeight < 1;
-
+            const storedNet = resolveLogPackageNet(log);
             const displayInjection = calculateInjectedAmount(log);
 
             return (
@@ -2936,8 +2678,8 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                 <div className="bg-slate-50 p-2 rounded-lg grid grid-cols-2 gap-2 text-[10px]">
                   <div>
                     <span className="text-slate-400">C权 / B2权: </span>
-                    <span className={`font-mono font-bold ${cWeight < 0.8 ? 'text-amber-800 bg-amber-100 px-1 rounded' : 'text-slate-800'}`} title={cWeight < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
-                      {cWeight.toFixed(4)}{cWeight < 0.8 ? ' (低)' : ''} / {isRevenueLine ? '—' : b2Weight.toFixed(4)}
+                    <span className={`font-mono font-bold ${cWeight !== undefined && cWeight < 0.8 ? 'text-amber-800 bg-amber-100 px-1 rounded' : 'text-slate-800'}`} title={cWeight !== undefined && cWeight < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
+                      {cWeight !== undefined ? `${cWeight.toFixed(4)}${cWeight < 0.8 ? ' (低)' : ''}` : '—'} / {isRevenueLine ? '—' : (b2Weight !== undefined ? b2Weight.toFixed(4) : '—')}
                     </span>
                   </div>
                   <div className="text-right">
@@ -2947,11 +2689,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                   <div className="col-span-2 flex justify-between items-center border-t border-slate-100 pt-1 mt-1">
                     <span className="text-slate-500 font-bold">{isValueLine ? '产兑包' : '收款包'}:</span>
                     <span className={`font-mono font-bold ${isValueLine ? 'text-emerald-600' : 'text-amber-600'}`}>
-                      {isValueLine ? (
-                        valHasHedge ? `${formatMoney(valPreHedge)} → ${formatMoney(valPostHedge)}` : formatMoney(valPostHedge)
-                      ) : (
-                        revHasHedge ? `${formatMoney(revPreHedge)} → ${formatMoney(revPostHedge)}` : formatMoney(revPostHedge)
-                      )}
+                      {formatMoney(storedNet)}
                     </span>
                   </div>
                 </div>
@@ -2973,7 +2711,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
           <table className="w-full text-left whitespace-nowrap min-w-max">
             <thead className="bg-white z-10">
               <tr className="bg-slate-50/90 text-xs font-medium text-slate-500 border-b border-slate-200">
-                <th className="px-2 py-3">矿山编号</th>
+                <th className="px-2 py-3">项目编号</th>
                 <th className="px-2 py-3">类别</th>
                 <th className="px-2 py-3">编号</th>
                 <th className="px-2 py-3 hidden md:table-cell">业务日期</th>
@@ -2996,32 +2734,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                 if (!log) return null;
                 const collector = resolveCollector(log.recordedCollectorId, allUsers);
                 const resource = resources.find(r => r.id === log.miningId);
-                
-                let fallbackCWeight = 1;
-                let fallbackB2Weight = 1;
-                if (resource) {
-                  const hInfo = calculateHedgeCapacitiesAndWeights(resource, hedgeLogs);
-                  fallbackCWeight = hInfo.cWeightRev;
-                  fallbackB2Weight = hInfo.b2Weight;
-                }
-                const cWeight = (log.cClassRatio !== undefined && log.cClassRatio !== null) ? Number(log.cClassRatio) : fallbackCWeight;
-                const b2Weight = (log.b2ClassRatio !== undefined && log.b2ClassRatio !== null) ? Number(log.b2ClassRatio) : fallbackB2Weight;
-                const factor = getLogRefineFactor(log, resource, collector);
-                const rawAmount = log.rawAmount || log.amount || 0;
-
+                const { cWeight, b2Weight } = resolveServerWeights(resource, log);
                 const isValueLine = log.category === RefineCategory.Value;
                 const isRevenueLine = log.category === RefineCategory.Revenue;
-
-                // 产值对冲前: rawAmount × 提炼因子
-                const valPreHedge = rawAmount * factor;
-                const valPostHedge = valPreHedge * cWeight * b2Weight;
-                const valHasHedge = cWeight < 1 || b2Weight < 1;
-
-                // 收款对冲前: 注入积分 × 提炼因子
-                const revPreHedge = calculateInjectedAmount(log) * factor;
-                const revPostHedge = revPreHedge * cWeight;
-                const revHasHedge = cWeight < 1;
-
+                const storedNet = resolveLogPackageNet(log);
                 const displayInjection = calculateInjectedAmount(log);
 
                 return (
@@ -3058,10 +2774,10 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                     </td>
                     <td className="px-2 py-4 text-right font-mono font-bold text-slate-700">{formatMoney(getRawInputAmount(log))}</td>
                     <td className="px-2 py-4 text-right font-mono font-bold text-slate-700">{formatMoney(displayInjection)}</td>
-                    <td className={`px-2 py-4 text-right font-mono font-black ${cWeight < 0.8 ? 'bg-amber-100/60 text-amber-900' : 'text-slate-900 bg-slate-50/50'}`} title={cWeight < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
+                    <td className={`px-2 py-4 text-right font-mono font-black ${cWeight !== undefined && cWeight < 0.8 ? 'bg-amber-100/60 text-amber-900' : 'text-slate-900 bg-slate-50/50'}`} title={cWeight !== undefined && cWeight < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
                       <span className="inline-flex items-center justify-end gap-1">
-                        {cWeight.toFixed(4)}
-                        {cWeight < 0.8 && (
+                        {cWeight !== undefined ? cWeight.toFixed(4) : '—'}
+                        {cWeight !== undefined && cWeight < 0.8 && (
                           <span className="px-1 py-0.2 text-[9px] bg-amber-500 text-white rounded font-black shadow-sm" title="当前 C 权低于 0.8，请确认风险。">
                             ⚠️ 低
                           </span>
@@ -3069,21 +2785,13 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                       </span>
                     </td>
                     <td className="px-2 py-4 text-right font-mono font-black text-slate-900 bg-slate-50/50">
-                      {isRevenueLine ? '—' : b2Weight.toFixed(4)}
+                      {isRevenueLine ? '—' : (b2Weight !== undefined ? b2Weight.toFixed(4) : '—')}
                     </td>
                     <td className="px-2 py-4 text-right font-mono font-bold text-emerald-600">
-                      {isValueLine ? (
-                        valHasHedge
-                          ? `${formatMoney(valPreHedge)} → ${formatMoney(valPostHedge)}`
-                          : formatMoney(valPostHedge)
-                      ) : '—'}
+                      {isValueLine ? formatMoney(storedNet) : '—'}
                     </td>
                     <td className="px-2 py-4 text-right font-mono font-bold text-amber-600">
-                      {isRevenueLine ? (
-                        revHasHedge
-                          ? `${formatMoney(revPreHedge)} → ${formatMoney(revPostHedge)}`
-                          : formatMoney(revPostHedge)
-                      ) : '—'}
+                      {isRevenueLine ? formatMoney(storedNet) : '—'}
                     </td>
                     <td className="px-2 py-4 text-slate-500 font-mono hidden md:table-cell">
                       {log.confirmedAt ? new Date(log.confirmedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '-'}
@@ -3217,7 +2925,7 @@ const ValueCreation: React.FC<ValueCreationProps> = ({
                   <thead className="bg-slate-50 sticky top-0 z-10 border-b border-slate-200">
                     <tr>
                       <th className="p-2 font-bold text-slate-600 w-16">行号</th>
-                      <th className="p-2 font-bold text-slate-600 w-24">矿山编号</th>
+                      <th className="p-2 font-bold text-slate-600 w-24">项目编号</th>
                       <th className="p-2 font-bold text-slate-600 w-16">类别</th>
                       <th className="p-2 font-bold text-slate-600 w-24">采集主体</th>
                       <th className="p-2 font-bold text-slate-600 w-24">业务日期</th>

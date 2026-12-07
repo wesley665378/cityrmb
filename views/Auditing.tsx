@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import { useDedupe } from '../src/hooks/useDedupe';
 import {
   User,
@@ -9,7 +9,6 @@ import {
   RefineType,
   MiningResource,
 } from "../types";
-import { calculateConsumptionMirrorFields } from "@/utils/business";
 import { calculateInjectedAmount, getRawInputAmount } from "@/utils/consumptionHedge";
 import { aggregateMiningQuadrantsFromLogs } from "@/utils/purification";
 import {
@@ -62,11 +61,17 @@ import {
 } from "@/utils/dateUtils";
 import { InfoTip } from "@/components/InfoTip";
 import { BusinessDateFilter } from "@/components/BusinessDateFilter";
-import { ChevronLeft, ChevronRight, CheckCheck } from 'lucide-react';
+import { ChevronLeft, ChevronRight, CheckCheck, RotateCcw } from 'lucide-react';
 
 import { fetchWorkspaceData } from "@/api/workspace";
+import { fetchMineralStatusesForIds, formatMineralMirrorFields, MineralWeightEntry } from "@/api/resources";
+import { revokeConsumeAudit, RevokeConsumeResponse } from "@/api/audit";
+import { fetchAuditConfirmPreview, ConfirmationPreviewData } from "@/api/confirmPreview";
+import { sanitizeErrorMessage, buildIdempotencyKey } from "@/api/client";
 import { toast } from "sonner";
 import { CityGuardianModal, useCityGuardianModal } from "@/components/CityGuardianModal";
+import { ConfirmationPreviewModal } from "@/components/ConfirmationPreviewModal";
+import { RevokeConsumeModal } from "@/components/RevokeConsumeModal";
 import { StatementVerificationModal } from '../src/components/StatementVerificationModal';
 import { useTerms } from "@/hooks/useTerms";
 
@@ -75,7 +80,8 @@ interface AuditingProps {
   logs: ValueCreationLog[];
   users: User[];
   resources: MiningResource[];
-  onAudit: (logId: string, status: AuditStatus, verifiedAmount?: number, auditNotes?: string) => void;
+  onAudit: (logId: string, status: AuditStatus, verifiedAmount?: number, auditNotes?: string, idempotencyKey?: string) => void | Promise<void | boolean>;
+  onRevokeConsumeSuccess?: (res: RevokeConsumeResponse, revokeReason: string, fallbackBillId?: string) => void;
   processingLogIds?: Set<string>;
   onRefreshWorkspace?: () => Promise<void>;
   onDeleteLog?: (logId: string) => void;
@@ -88,6 +94,7 @@ const Auditing: React.FC<AuditingProps> = ({
   users,
   resources,
   onAudit,
+  onRevokeConsumeSuccess,
   processingLogIds = new Set(),
   onRefreshWorkspace,
   onDeleteLog,
@@ -102,17 +109,32 @@ const Auditing: React.FC<AuditingProps> = ({
     "pending" | "confirmed" | "history" | "linked" | "consumption"
   >("pending");
   const [confirmingLog, setConfirmingLog] = useState<ValueCreationLog | null>(null);
+  const [revokingLog, setRevokingLog] = useState<ValueCreationLog | null>(null);
+  const [isRevokingConsume, setIsRevokingConsume] = useState(false);
+  const [consumptionStatusFilter, setConsumptionStatusFilter] = useState<"all" | "pending" | "confirmed">("all");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedLogIds, setSelectedLogIds] = useState<Set<string>>(new Set());
-  const [isBatchConfirming, setIsBatchConfirming] = useState(false);
   const [isStatementModalOpen, setIsStatementModalOpen] = useState(false);
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [isConfirmingAudit, setIsConfirmingAudit] = useState(false);
+  const [previewData, setPreviewData] = useState<ConfirmationPreviewData | null>(null);
+  const [pendingAudit, setPendingAudit] = useState<{
+    log: ValueCreationLog;
+    verifiedAmount?: number;
+    auditNotes?: string;
+    attemptNonce: string;
+  } | null>(null);
+  const revokeAttemptNonceRef = useRef<string | null>(null);
+  const isRevokingConsumeRef = useRef<boolean>(false);
+  const directApproveNonceMapRef = useRef<Map<string, string>>(new Map());
   const PAGE_SIZE = 50;
 
   useEffect(() => {
     setCurrentPage(1);
     setSelectedLogIds(new Set());
-  }, [activeTab]);
+  }, [activeTab, consumptionStatusFilter]);
 
   // Map ValueCreationLog (from audit list) to AuditApiData required by ConsumptionAudit
   const mappedAuditApiData = useMemo<AuditApiData | null>(() => {
@@ -153,8 +175,44 @@ const Auditing: React.FC<AuditingProps> = ({
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
 
-  const isNpcxie = user.role === Role.npcxie;
+  const isVp = String(user?.category ?? '').trim().toUpperCase() === 'VP';
+  const isNpcxie =
+    !isVp &&
+    (user.role === Role.npcxie ||
+      String(user.role ?? '').trim().toLowerCase() === 'npcxie' ||
+      String(user.id ?? '').trim().toLowerCase() === 'npcxie' ||
+      String(user.userId ?? '').trim().toLowerCase() === 'npcxie');
   const isAdmin = isSystemAdmin(user);
+  // 与生产 BE canRevokeConsumeAudit 对齐：仅 npcxie 或系统管理员（VP 一律 false，禁止用 role===npc 或 isGlobalReader 放宽）
+  const canRevokeConsume = !isVp && (isNpcxie || isAdmin);
+
+  // 仅允许撤销「已确权」的动态消耗单（dtcb，消耗确权或历史手动确权）；禁止收款确权、联动确权、已入库单
+  const isRevocableConsumeLog = React.useCallback((log: ValueCreationLog | null | undefined): boolean => {
+    if (!log || !isDynamicCostLog(log)) return false;
+    const statusStr = String(log.status ?? '').trim();
+    const isConfirmed =
+      log.status === AuditStatus.Confirmed ||
+      statusStr === '已确权' ||
+      statusStr === 'Confirmed';
+    if (!isConfirmed) return false;
+    const cType = String(log.confirmationType ?? '').trim();
+    if (cType === '收款确权' || cType === '联动确权' || cType === '自动确权') return false;
+    return cType === '' || cType === '消耗确权' || cType === '手动确权';
+  }, []);
+
+  const formatConfirmedAtCell = (value: unknown): string => {
+    if (value == null || value === '' || value === 0) return '-';
+    const d = new Date(value as string | number);
+    if (Number.isNaN(d.getTime())) return '-';
+    return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  };
+
+  const formatConfirmedAtExport = (value: unknown): string => {
+    if (value == null || value === '' || value === 0) return '-';
+    const d = new Date(value as string | number);
+    if (Number.isNaN(d.getTime())) return '-';
+    return d.toLocaleString();
+  };
 
   // 根据选择的月份或业务日区间过滤日志
   const monthlyLogs = useMemo(() => {
@@ -197,11 +255,31 @@ const Auditing: React.FC<AuditingProps> = ({
     [monthlyLogs],
   );
 
-  // 1.7. 消耗记录过滤逻辑（只接收动态消耗申请组件）
+  // 1.7. 待确权消耗待办（仅 Pending，用于待办角标计数）
   const consumptionTasks = useMemo(
     () => monthlyLogs.filter((log) => isConsumptionPendingLog(log)),
     [monthlyLogs],
   );
+
+  // 1.7b. 「消耗确权」列表数据：展示待确权 + 已确权（支持 npcxie 对已确权单据执行撤销确权），按状态筛选
+  const consumptionDisplayTasks = useMemo(() => {
+    const base = monthlyLogs.filter((log) => {
+      if (!isDynamicCostLog(log)) return false;
+      const statusStr = String(log.status ?? '').trim();
+      const isPending = log.status === AuditStatus.Pending || statusStr === '待确权' || statusStr === 'Pending';
+      const isConfirmed = log.status === AuditStatus.Confirmed || statusStr === '已确权' || statusStr === 'Confirmed';
+      if (consumptionStatusFilter === "pending") return isPending;
+      if (consumptionStatusFilter === "confirmed") return isConfirmed;
+      return isPending || isConfirmed;
+    });
+    // 待确权优先排前，已确权排后，同组按时间倒序
+    return [...base].sort((a, b) => {
+      const aPending = a.status === AuditStatus.Pending ? 0 : 1;
+      const bPending = b.status === AuditStatus.Pending ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return (b.timestamp || 0) - (a.timestamp || 0);
+    });
+  }, [monthlyLogs, consumptionStatusFilter]);
 
   // 首次进入组件时：根据待办优先级自动锁定默认 Tab（收款 > 消耗 > 联动）
   const hasInitializedTabRef = React.useRef(false);
@@ -252,8 +330,30 @@ const Auditing: React.FC<AuditingProps> = ({
 
   const paginatedConsumptionTasks = useMemo(() => {
     const start = (currentPage - 1) * PAGE_SIZE;
-    return consumptionTasks.slice(start, start + PAGE_SIZE);
-  }, [consumptionTasks, currentPage]);
+    return consumptionDisplayTasks.slice(start, start + PAGE_SIZE);
+  }, [consumptionDisplayTasks, currentPage]);
+
+  // 列表与导出 C 权 / B2 权：按 miningId 去重读取 GET /api/minerals/:id/status（同一矿只请求一次）
+  const [mineralStatusMap, setMineralStatusMap] = useState<Record<string, MineralWeightEntry>>({});
+  const fetchedMiningIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (activeTab !== "history" && activeTab !== "consumption") return;
+    const visibleRows = activeTab === "history" ? paginatedHistoryTasks : paginatedConsumptionTasks;
+    const miningIds = visibleRows.map((row) => row?.miningId);
+    let cancelled = false;
+    fetchMineralStatusesForIds(miningIds, fetchedMiningIdsRef.current)
+      .then((fetched) => {
+        if (cancelled || Object.keys(fetched).length === 0) return;
+        setMineralStatusMap((prev) => ({ ...prev, ...fetched }));
+      })
+      .catch(() => {
+        // 静默忽略，缺失时展示「—」
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, paginatedHistoryTasks, paginatedConsumptionTasks]);
 
   const paginatedConfirmedTasks = useMemo(() => {
     const start = (currentPage - 1) * PAGE_SIZE;
@@ -485,132 +585,231 @@ const Auditing: React.FC<AuditingProps> = ({
     };
   }, [monthlyLogs, resources, users]);
 
+  // 确权试算硬约束：仅消耗确权走此入口，每次单笔确权均实时请求后端只读试算接口，严禁复用/缓存申报试算结果
+  const requestAuditConfirmPreview = async (
+    log: ValueCreationLog,
+    verifiedAmount?: number,
+    auditNotes?: string,
+    options?: { closeConsumptionAuditOnSuccess?: boolean }
+  ) => {
+    if (isPreviewLoading || isConfirmingAudit || processingLogIds.has(log.id)) return;
+
+    const categoryLabel =
+      log.type === RefineType.NonEffectiveHours
+        ? 'FXDC 非有效工时对冲'
+        : log.costCategory === 'B' && log.valueConsumptionMode === 'B2'
+          ? 'B2类消耗'
+          : log.costCategory
+            ? `${log.costCategory}类消耗`
+            : '动态消耗';
+    const declaredAmount =
+      verifiedAmount !== undefined
+        ? verifiedAmount
+        : (log.dynamicCost || calculateInjectedAmount(log) || log.amount || 0);
+
+    setIsPreviewLoading(true);
+    const loadingToastId = toast.loading('正在试算确权影响…');
+    try {
+      const preview = await fetchAuditConfirmPreview({
+        logId: log.id,
+        status: AuditStatus.Confirmed,
+        verifiedAmount,
+        auditNotes,
+        fallbackMeta: {
+          billNo: log.id,
+          category: categoryLabel,
+          amount: declaredAmount,
+        },
+      });
+      toast.dismiss(loadingToastId);
+      if (options?.closeConsumptionAuditOnSuccess) {
+        setConfirmingLog(null);
+      }
+      setPendingAudit({
+        log,
+        verifiedAmount,
+        auditNotes,
+        attemptNonce: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      });
+      setPreviewData(preview);
+      setIsPreviewOpen(true);
+    } catch (err: any) {
+      toast.dismiss(loadingToastId);
+      showAlert(`确权影响试算失败，已中止确权：${sanitizeErrorMessage(err?.message || '请稍后重试')}`);
+    } finally {
+      setIsPreviewLoading(false);
+    }
+  };
+
+  const handleCancelAuditPreview = () => {
+    if (isConfirmingAudit || isPreviewLoading) return;
+    setIsPreviewOpen(false);
+    setPreviewData(null);
+    setPendingAudit(null);
+  };
+
+  const handleConfirmAuditPreview = async () => {
+    if (!pendingAudit || isConfirmingAudit) return;
+    const { log, verifiedAmount, auditNotes, attemptNonce } = pendingAudit;
+    const idempotencyKey = buildIdempotencyKey('audit', log.id, 'confirmed', attemptNonce);
+
+    setIsConfirmingAudit(true);
+    try {
+      const ok = await onAudit(log.id, AuditStatus.Confirmed, verifiedAmount, auditNotes, idempotencyKey);
+      if (ok !== false) {
+        triggerRowHighlight([log.id]);
+        setIsPreviewOpen(false);
+        setPreviewData(null);
+        setPendingAudit(null);
+      }
+    } catch (err: any) {
+      showAlert(`确权执行失败：${sanitizeErrorMessage(err?.message || '请稍后重试')}`);
+    } finally {
+      setIsConfirmingAudit(false);
+    }
+  };
+
   const handleAction = (
     log: ValueCreationLog,
     action: "approve" | "reject",
   ) => {
     if (isLocked(`action-${log.id}-${action}`)) return;
-    let nextStatus: AuditStatus = log.status;
-    if (action === "reject") {
-      nextStatus = AuditStatus.Rejected;
-    } else {
-      nextStatus = AuditStatus.Confirmed;
-    }
-
-    const isConsumption = isDynamicCostLog(log);
-    const collectorDisplay = formatCollectorDisplay(log.recordedCollectorId, users);
-    const businessDateStr = resolveLogBusinessDate(log);
-    const confirmationTypeStr = formatConfirmationType(log);
-    const injectedAmount = calculateInjectedAmount(log);
 
     if (action === "reject") {
+      const collectorDisplay = formatCollectorDisplay(log.recordedCollectorId, users);
+      const businessDateStr = resolveLogBusinessDate(log);
+      const injectedAmount = calculateInjectedAmount(log);
+      const rejectNonce = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
       showConfirm(
         `驳回后该记录将退出当前确权流程，可能需要重新提报。\n\n` +
         `• 申报编号：${log.id}\n` +
         `• 业务日期：${businessDateStr}\n` +
-        `• 矿山编号：${log.miningId}\n` +
+        `• 项目编号：${log.miningId}\n` +
         `• 采集主体：${collectorDisplay}\n` +
         `• 提积分额：${injectedAmount.toLocaleString()} 积分\n\n` +
         `确定驳回该笔价值提报单据？`,
         () => {
-          onAudit(log.id, nextStatus);
-          triggerRowHighlight([log.id]);
+          const idempotencyKey = buildIdempotencyKey('audit', log.id, 'rejected', rejectNonce);
+          void Promise.resolve(onAudit(log.id, AuditStatus.Rejected, undefined, undefined, idempotencyKey)).then((ok) => {
+            if (ok !== false) {
+              triggerRowHighlight([log.id]);
+            }
+          });
         },
         undefined,
         '确认驳回',
         '取消'
       );
-    } else {
-      showConfirm(
-        `确定要【${isConsumption ? '消耗确权' : '收款确权'}】该笔价值提报单据吗？\n\n` +
-        `• 申报编号：${log.id}\n` +
-        `• 业务日期：${businessDateStr}\n` +
-        `• 矿山编号：${log.miningId}\n` +
-        `• 采集主体：${collectorDisplay}\n` +
-        `• 确权类型：${confirmationTypeStr}\n` +
-        `• 提积分额：${injectedAmount.toLocaleString()} 积分\n` +
-        `• 净包数值：￥${Math.round(log.netValue || 0).toLocaleString()}\n\n` +
-        `确认后，该笔待确权资产将正式转为【已确权】。`,
-        () => {
-          onAudit(log.id, nextStatus);
-          triggerRowHighlight([log.id]);
-        },
-        undefined,
-        isConsumption ? '消耗确权' : '收款确权',
-        '取消'
-      );
-    }
-  };
-
-  const handleBatchConfirm = () => {
-    if (isBatchConfirming) return;
-    
-    const isConsumptionTab = activeTab === "consumption";
-    const typeLabel = isConsumptionTab ? "消耗确权" : "收款确权";
-    const amountLabel = isConsumptionTab ? "提总额合计" : "提积分额合计";
-
-    // 如果勾选了特定行，则对勾选的有效待确权行进行确权；若未勾选，则对当前筛选下的全部待确权行进行批量确权
-    const targetTasks = selectedLogIds.size > 0
-      ? pendingConfirmableTasks.filter(l => selectedLogIds.has(l.id))
-      : pendingConfirmableTasks;
-
-    if (targetTasks.length === 0) {
-      showAlert(`当前无可确权的${typeLabel}记录，或所选单据已在处理中。`);
       return;
     }
 
-    const totalAmount = targetTasks.reduce((sum, l) => {
-      if (isConsumptionTab) {
-        return sum + (l.dynamicCost || calculateInjectedAmount(l) || l.amount || 0);
+    // 仅消耗确权（含 FXDC / A / B1 / B2 / C / D 等，不依赖 activeTab）走两段式试算预览
+    if (isDynamicCostLog(log) || log.type === RefineType.NonEffectiveHours) {
+      void requestAuditConfirmPreview(log);
+      return;
+    }
+
+    // 收款确权等非消耗单据不调试算、不弹试算窗，直接走 onAudit（带稳定 ASCII 幂等键，同单重试复用 attemptNonce）
+    if (processingLogIds.has(log.id)) return;
+    let approveNonce = directApproveNonceMapRef.current.get(log.id);
+    if (!approveNonce) {
+      approveNonce = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      directApproveNonceMapRef.current.set(log.id, approveNonce);
+    }
+    const approveKey = buildIdempotencyKey('audit', log.id, 'confirmed', approveNonce);
+    void Promise.resolve(onAudit(log.id, AuditStatus.Confirmed, undefined, undefined, approveKey)).then((ok) => {
+      if (ok !== false) {
+        directApproveNonceMapRef.current.delete(log.id);
+        triggerRowHighlight([log.id]);
       }
-      return sum + calculateInjectedAmount(l);
-    }, 0);
-    const totalNet = targetTasks.reduce((sum, l) => sum + (l.netValue || 0), 0);
+    });
+  };
 
-    showConfirm(
-      `确定要对当前 ${targetTasks.length} 笔【${typeLabel}】记录进行批量确权吗？\n\n` +
-      `• 待确权笔数：${targetTasks.length} 笔\n` +
-      `• ${amountLabel}：${totalAmount.toLocaleString()} 积分\n` +
-      `• 净包数值合计：￥${Math.round(totalNet).toLocaleString()}\n\n` +
-      `确认后，系统将依次执行确权，将单据转为【已确权】状态并自动同步联动确权与工作区。`,
-      async () => {
-        setIsBatchConfirming(true);
-        const toastId = toast.loading(`正在批量确权 (0/${targetTasks.length})...`);
-        let successCount = 0;
-        let failCount = 0;
+  const handleBatchConfirm = () => {
+    // 禁止跳过试算静默批量确权；同时明确区分消耗与收款口径
+    showAlert('暂不开放批量确权：消耗须逐笔试算后再确权，收款可单笔直接确权。');
+  };
 
+  // 撤销消耗确权：前端仅负责传参（billId/logId, revokeReason）+ 幂等键，严禁在前端做冲销计算
+  const handleConfirmRevokeConsume = async (revokeReason: string) => {
+    if (!canRevokeConsume || !revokingLog || isRevokingConsume || isRevokingConsumeRef.current) return;
+    if (!isRevocableConsumeLog(revokingLog)) {
+      showAlert('当前单据不符合撤销确权条件（仅支持已确权的动态消耗单据）。');
+      return;
+    }
+    const cleanedReason = String(revokeReason ?? '').trim();
+    if (cleanedReason.length < 3) {
+      showAlert('撤销原因至少填写 3 个字，请补充后再提交。');
+      return;
+    }
+    const targetLog = revokingLog;
+    const safeTargetId = String(targetLog.id ?? '').trim();
+    if (!safeTargetId) {
+      showAlert('单据编号异常，无法执行撤销确权。');
+      return;
+    }
+    // 同一次撤销（含失败重试与连点）复用同一 Idempotency-Key；仅在成功或取消重开后重置
+    if (!revokeAttemptNonceRef.current) {
+      revokeAttemptNonceRef.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const idempotencyKey = buildIdempotencyKey('revoke-consume', safeTargetId, 'revoke', revokeAttemptNonceRef.current);
+
+    isRevokingConsumeRef.current = true;
+    setIsRevokingConsume(true);
+    const toastId = toast.loading('正在执行撤销确权与安全冲销…');
+    try {
+      const result = await revokeConsumeAudit(safeTargetId, cleanedReason, { idempotencyKey });
+      toast.dismiss(toastId);
+      revokeAttemptNonceRef.current = null;
+
+      // 优先以服务端回传的权威字段更新界面状态（严禁在前端重算对冲或矿山权重）
+      if (onRevokeConsumeSuccess) {
+        onRevokeConsumeSuccess(result, cleanedReason, safeTargetId);
+      }
+
+      // 若服务端未返回 recalibratedLogs，则自动拉取工作区；刷新失败时不回滚已落库的待确权状态
+      const hasRecalibratedLogs = Array.isArray(result?.recalibratedLogs) && result.recalibratedLogs.length > 0;
+      let refreshFailed = false;
+      if (!hasRecalibratedLogs && onRefreshWorkspace) {
         try {
-          for (let i = 0; i < targetTasks.length; i++) {
-            const task = targetTasks[i];
-            toast.loading(`正在批量确权 (${i + 1}/${targetTasks.length})...`, { id: toastId });
-            try {
-              await onAudit(task.id, AuditStatus.Confirmed);
-              successCount++;
-            } catch (err) {
-              console.error(`Batch audit failed for log ${task.id}:`, err);
-              failCount++;
-            }
-          }
-
-          toast.dismiss(toastId);
-          if (failCount === 0) {
-            toast.success(`批量确权成功！共完成 ${successCount} 笔${typeLabel}。`);
-          } else {
-            toast.warning(`批量确权完成：成功 ${successCount} 笔，失败 ${failCount} 笔。`);
-          }
-          triggerRowHighlight(targetTasks.map(t => t.id));
-          setSelectedLogIds(new Set());
-        } catch (e: any) {
-          toast.dismiss(toastId);
-          toast.error(`批量确权发生异常：${e?.message || '未知错误'}`);
-        } finally {
-          setIsBatchConfirming(false);
+          await onRefreshWorkspace();
+        } catch {
+          refreshFailed = true;
         }
-      },
-      undefined,
-      '确认批量确权',
-      '取消'
-    );
+      }
+
+      setRevokingLog(null);
+      triggerRowHighlight([safeTargetId]);
+
+      const displayId = safeTargetId ? (safeTargetId.startsWith('#') ? safeTargetId : `#${safeTargetId}`) : '#—';
+      const rawTrailId = result?.auditTrailId;
+      const normalizedTrailId =
+        rawTrailId !== null && rawTrailId !== undefined ? String(rawTrailId).trim() : '';
+      const auditTrailId =
+        normalizedTrailId &&
+        normalizedTrailId.toLowerCase() !== 'undefined' &&
+        normalizedTrailId.toLowerCase() !== 'null'
+          ? normalizedTrailId
+          : '';
+      const messageLines = [
+        `单据 ${displayId} 已退回待确权，相关个人成本包、历史欠产包及项目 B2 权重对冲已由服务端重算完成。`,
+      ];
+      if (auditTrailId) {
+        messageLines.push(`• 审计流水号：${auditTrailId}`);
+      }
+      if (refreshFailed) {
+        messageLines.push('• 提示：单据已退回待确权，但工作区自动刷新未完成，请手动点击「刷新」核对最新数据。');
+      }
+      showAlert(messageLines.join('\n\n'));
+    } catch (err: any) {
+      toast.dismiss(toastId);
+      const rawErrMsg = String(err?.message || err?.data?.message || err?.data?.error || '请稍后重试').trim();
+      showAlert(`撤销确权失败：${sanitizeErrorMessage(rawErrMsg)}`);
+    } finally {
+      isRevokingConsumeRef.current = false;
+      setIsRevokingConsume(false);
+    }
   };
 
   const handleRefresh = async () => {
@@ -633,55 +832,73 @@ const Auditing: React.FC<AuditingProps> = ({
     toast.info("【说明】入库检查为合规与指标逻辑校验，非数据库写库指令。");
   };
 
-  const exportToExcel = () => {
+  const exportToExcel = async () => {
     if (!canExport) {
       toast.error(EXPORT_DISABLED_TOOLTIP);
       return;
     }
-    const dataToExport = (() => {
+    const sourceRows = (() => {
       switch (activeTab) {
         case "pending":
           return auditTasks;
         case "linked":
           return linkedTasks;
         case "consumption":
-          return consumptionTasks;
+          return consumptionDisplayTasks;
         case "confirmed":
           return confirmedTasks;
         default:
           return historyTasks;
       }
-    })().map((log) => {
+    })();
+
+    let exportStatusMap = mineralStatusMap;
+    if (activeTab === "history" || activeTab === "consumption") {
+      try {
+        const fetched = await fetchMineralStatusesForIds(
+          sourceRows.map((row) => row?.miningId),
+          fetchedMiningIdsRef.current,
+        );
+        if (Object.keys(fetched).length > 0) {
+          exportStatusMap = { ...mineralStatusMap, ...fetched };
+          setMineralStatusMap(exportStatusMap);
+        }
+      } catch {
+        // 静默忽略，缺失显示「—」
+      }
+    }
+
+    const dataToExport = sourceRows.map((log) => {
       if (activeTab === "history" || activeTab === "consumption") {
-        const { cWeightValue, b2WeightValue, revLimitStr, valLimitCStr, valLimitB2Str } = calculateConsumptionMirrorFields(log, resources, logs);
+        const { cWeightNum, cWeightValue, b2WeightValue, revLimitStr, valLimitB2Str } = formatMineralMirrorFields(log, resources, exportStatusMap);
         
         return {
           '申报编号': log.id,
           '提报日期': resolveLogBusinessDate(log),
           '提报时间': formatSubmissionTime(log.timestamp),
-          '矿山编号': log.miningId,
+          '项目编号': log.miningId,
           '采集主体': formatCollectorDisplay(log.recordedCollectorId, users),
           '经营单元': users.find(u => u.id === log.rankId)?.center || "未分配",
           '非效对冲': (log.type === RefineType.NonEffectiveHours || isNonEffectiveHoursEffective(log)) ? getNonEffectiveHoursDeduction(log) : '-',
           'A': (isDynamicCostLog(log) && log.costCategory === 'A') ? log.dynamicCost : '-',
           'C积分': (isDynamicCostLog(log) && log.costCategory === 'C') ? log.dynamicCost : '-',
-          'C权': Number(cWeightValue) < 0.8 ? `${cWeightValue} (低)` : cWeightValue,
+          'C权': cWeightNum !== undefined && cWeightNum < 0.8 ? `${cWeightValue} (低)` : cWeightValue,
           '款初/款当': revLimitStr,
           'B1': (isDynamicCostLog(log) && log.costCategory === 'B' && log.valueConsumptionMode === 'B1') ? log.dynamicCost : '-',
           'B2积分': (isDynamicCostLog(log) && log.costCategory === 'B' && log.valueConsumptionMode === 'B2') ? log.dynamicCost : '-',
           'B2权': b2WeightValue,
           '产初/产当 ': valLimitB2Str,
-          '确权日期': log.confirmedAt ? new Date(log.confirmedAt).toLocaleString() : '-',
+          '确权日期': formatConfirmedAtExport(log.confirmedAt),
           '确权状态': log.status === AuditStatus.Approved ? '入库' : log.status
         };
       } else {
         return {
           编号: log.id,
           业务日期: resolveLogBusinessDate(log),
-          确权日期: log.confirmedAt ? new Date(log.confirmedAt).toLocaleString() : '-',
+          确权日期: formatConfirmedAtExport(log.confirmedAt),
           提交日期: formatSubmissionDate(log.timestamp),
           类别: log.type,
-          矿山编号: log.miningId,
+          项目编号: log.miningId,
           确权类型: formatConfirmationType(log),
           申请角色: log.rankId,
           采集主体: formatCollectorDisplay(log.recordedCollectorId, users),
@@ -732,9 +949,44 @@ const Auditing: React.FC<AuditingProps> = ({
         isOpen={!!confirmingLog}
         onClose={() => setConfirmingLog(null)}
         auditData={mappedAuditApiData}
-        onConfirm={async (id, finalConfirmedValue, auditNotes) => {
-          onAudit(id, AuditStatus.Confirmed, finalConfirmedValue, auditNotes);
+        onConfirm={async (_id, finalConfirmedValue, auditNotes) => {
+          if (!confirmingLog) return false;
+          await requestAuditConfirmPreview(confirmingLog, finalConfirmedValue, auditNotes, {
+            closeConsumptionAuditOnSuccess: true,
+          });
+          return false;
         }}
+      />
+      <ConfirmationPreviewModal
+        isOpen={isPreviewOpen}
+        scene="audit_confirm"
+        data={previewData}
+        loading={isPreviewLoading}
+        confirming={isConfirmingAudit}
+        onCancel={handleCancelAuditPreview}
+        onConfirm={handleConfirmAuditPreview}
+      />
+      <RevokeConsumeModal
+        isOpen={!!revokingLog}
+        target={
+          revokingLog
+            ? {
+                id: String(revokingLog.id ?? ''),
+                miningId: revokingLog.miningId,
+                collectorDisplay: formatCollectorDisplay(revokingLog.recordedCollectorId, users),
+                amount: Math.abs(Math.round(Number(revokingLog.dynamicCost || revokingLog.amount || 0))),
+              }
+            : null
+        }
+        submitting={isRevokingConsume}
+        onCancel={() => {
+          if (!isRevokingConsume && !isRevokingConsumeRef.current) {
+            revokeAttemptNonceRef.current = null;
+            setRevokingLog(null);
+          }
+        }}
+        onConfirm={handleConfirmRevokeConsume}
+        onValidationError={(msg) => showAlert(msg)}
       />
       <CityGuardianModal state={modalState} onClose={closeModal} />
       <StatementVerificationModal 
@@ -742,42 +994,18 @@ const Auditing: React.FC<AuditingProps> = ({
         onClose={() => setIsStatementModalOpen(false)}
         onSuccessRefresh={handleRefresh}
       />
-      {/* 单层统一工具条（合并确权规则与标题导航） */}
-      <div className="bg-white p-3 md:p-4 rounded-2xl shadow-sm border border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex items-center space-x-3">
-          <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center text-white shadow-md">
-            🛡️
-          </div>
-          <div>
-            <div className="flex items-center space-x-2">
-              <h3 className="text-lg md:text-xl font-black text-slate-800 tracking-tight uppercase">
-                {t('value_audit', '价值确权')}与月度结算
-              </h3>
-              <InfoTip 
-                title={`${t('revenue_audit', '收款确权')}流转规则`} 
-                content={`已确权${t('revenue', '收款')}：在${t('value_audit', '价值确权')}中由 npcxie 手动确认后转为已确权${t('revenue', '收款')}。自动${t('status_approved', '入库')}：已确权${t('revenue', '收款')} = 已确权${t('production_value', '产值')} = ${t('revenue_initial', '款初')} = ${t('value_initial', '产初')}，满90天储期后自动${t('status_approved', '入库')}。`} 
-              />
-            </div>
-            <p className="text-[10px] font-bold text-slate-400 mt-0.5">
-              {t('collector', '采集主体')}：{formatCollectorDisplay(user)} · 依据 7.1 分配律实时校验
-            </p>
-          </div>
+      {/* 待办中枢指标与当前采集主体上下文栏 */}
+      <div className="flex flex-wrap items-center gap-2.5 bg-slate-900 text-white px-4 md:px-5 py-3 rounded-2xl shadow-xs border border-slate-800">
+        <div className="flex items-center space-x-2 mr-1">
+          <span className="text-xs font-semibold text-slate-300">
+            {t('collector', '采集主体')}：{formatCollectorDisplay(user)}
+          </span>
+          <InfoTip 
+            title={`${t('revenue_audit', '收款确权')}流转规则`} 
+            content={`已确权${t('revenue', '收款')}：在${t('value_audit', '价值确权')}中由 npcxie 手动确认后转为已确权${t('revenue', '收款')}。自动${t('status_approved', '入库')}：已确权${t('revenue', '收款')} = 已确权${t('production_value', '产值')} = ${t('revenue_initial', '款初')} = ${t('value_initial', '产初')}，满90天储期后自动${t('status_approved', '入库')}。`} 
+          />
         </div>
-
-        <div className="flex items-center space-x-3">
-          <div className="bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-100 flex items-center space-x-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span className="text-xs font-black text-slate-700">{user.name}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* 待办中枢指标摘要栏 */}
-      <div className="flex flex-wrap items-center gap-2.5 bg-slate-900 text-white px-5 py-3 rounded-2xl shadow-sm border border-slate-800">
-        <div className="flex items-center space-x-2 mr-2">
-          <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse"></span>
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-200">待办清单中枢</span>
-        </div>
+        <span className="h-3.5 w-px bg-slate-700 hidden sm:inline"></span>
         <div className="flex items-center space-x-1.5 px-3 py-1 rounded-xl bg-slate-800 border border-slate-700/80 text-xs">
           <span className="text-slate-400">{t('revenue', '收款')}待办:</span>
           <span className={`font-mono font-bold ${auditTasks.length > 0 ? 'text-blue-400' : 'text-slate-300'}`}>{auditTasks.length} 笔</span>
@@ -894,6 +1122,29 @@ const Auditing: React.FC<AuditingProps> = ({
                 }}
               />
 
+              {activeTab === "consumption" && (
+                <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200 gap-0.5">
+                  {([
+                    { key: "all", label: "全部" },
+                    { key: "pending", label: "待确权" },
+                    { key: "confirmed", label: "已确权" },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setConsumptionStatusFilter(item.key)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                        consumptionStatusFilter === item.key
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-500 hover:text-slate-800"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <button
                 onClick={handleRefresh}
                 disabled={isRefreshing}
@@ -917,21 +1168,13 @@ const Auditing: React.FC<AuditingProps> = ({
               </button>
               {(activeTab === "pending" || activeTab === "consumption") && (
                 <button
+                  type="button"
                   onClick={handleBatchConfirm}
-                  disabled={isBatchConfirming || pendingConfirmableTasks.length === 0}
-                  className={`px-3 py-1.5 bg-blue-600 text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-blue-700 shadow-sm transition-all flex items-center space-x-1.5 active:scale-95 cursor-pointer ${isBatchConfirming || pendingConfirmableTasks.length === 0 ? "opacity-50 cursor-not-allowed" : ""}`}
-                  title={
-                    pendingConfirmableTasks.length === 0
-                      ? `当前无可确权的${activeTab === "consumption" ? "消耗" : "收款"}记录`
-                      : selectedLogIds.size > 0
-                        ? `批量确权已勾选的 ${selectedLogIds.size} 笔记录`
-                        : `批量确权当前筛选的全部 ${pendingConfirmableTasks.length} 笔待处理${activeTab === "consumption" ? "消耗" : "收款"}`
-                  }
+                  className="px-3 py-1.5 bg-slate-100 text-slate-600 border border-slate-200 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-slate-200 transition-all flex items-center space-x-1.5 cursor-pointer"
+                  title="消耗须逐笔试算；收款可单笔直接确权"
                 >
                   <CheckCheck className="w-3.5 h-3.5" />
-                  <span>
-                    批量确权{selectedLogIds.size > 0 ? ` (${selectedLogIds.size})` : ` (${pendingConfirmableTasks.length})`}
-                  </span>
+                  <span>批量确权（请逐笔操作）</span>
                 </button>
               )}
               {activeTab !== "history" && (
@@ -1041,25 +1284,21 @@ const Auditing: React.FC<AuditingProps> = ({
                     <th className="px-4 py-2 text-right font-bold whitespace-nowrap min-w-[96px]">{t('value_initial', '产初')}/{t('value_hedged', '产当')}</th>
                     <th className="px-4 py-2 text-center whitespace-nowrap min-w-[88px]">{t('status_confirmed', '确权')}日期</th>
                     <th className="px-4 py-2 text-right whitespace-nowrap min-w-[80px]">{t('status_confirmed', '确权')}状态</th>
-                    {activeTab === "consumption" && (
+                    {(activeTab === "consumption" || (activeTab === "history" && canRevokeConsume)) && (
                       <th className="sticky top-0 right-0 z-40 bg-slate-100 border-l border-slate-200/80 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.08)] px-4 py-2 text-right whitespace-nowrap min-w-[100px]">
                         <div className="flex items-center justify-end space-x-2">
                           <span>操作控制</span>
-                          <button
-                            onClick={handleBatchConfirm}
-                            disabled={isBatchConfirming || pendingConfirmableTasks.length === 0}
-                            title={
-                              pendingConfirmableTasks.length === 0
-                                ? "当前无可确权的消耗记录"
-                                : selectedLogIds.size > 0
-                                  ? `批量确权已勾选的 ${selectedLogIds.size} 笔记录`
-                                  : `批量确权当前筛选的全部 ${pendingConfirmableTasks.length} 笔待处理消耗`
-                            }
-                            className="inline-flex items-center space-x-1 px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs font-bold rounded-lg shadow-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                          >
-                            <CheckCheck className="w-3.5 h-3.5" />
-                            <span>批量确权{selectedLogIds.size > 0 ? ` (${selectedLogIds.size})` : ''}</span>
-                          </button>
+                          {activeTab === "consumption" && (
+                            <button
+                              type="button"
+                              onClick={handleBatchConfirm}
+                              title="消耗须逐笔试算；收款可单笔直接确权"
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-600 text-xs font-bold rounded-lg transition-all cursor-pointer"
+                            >
+                              <CheckCheck className="w-3.5 h-3.5" />
+                              <span>批量确权</span>
+                            </button>
+                          )}
                         </div>
                       </th>
                     )}
@@ -1068,7 +1307,7 @@ const Auditing: React.FC<AuditingProps> = ({
                 <tbody className="divide-y divide-slate-100 text-xs">
                   {(activeTab === "history" ? paginatedHistoryTasks : paginatedConsumptionTasks).map((log) => {
                     if (!log) return null;
-                    const { cWeightValue, b2WeightValue, revLimitStr, valLimitCStr, valLimitB2Str } = calculateConsumptionMirrorFields(log, resources, logs);
+                    const { cWeightNum, cWeightValue, b2WeightValue, revLimitStr, valLimitB2Str } = formatMineralMirrorFields(log, resources, mineralStatusMap);
                     
                     const collectorUser = users.find((u) => u.id === log.recordedCollectorId);
                     const collectorDisplay = collectorUser
@@ -1087,13 +1326,21 @@ const Auditing: React.FC<AuditingProps> = ({
                             <input
                               type="checkbox"
                               checked={selectedLogIds.has(log.id)}
+                              disabled={log.status !== AuditStatus.Pending}
                               onChange={() => toggleSelectLog(log.id)}
-                              className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                              className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                             />
                           </td>
                         )}
                         <td className={`px-4 py-2 sticky z-30 border-r border-slate-200/80 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)] ${activeTab === "consumption" ? "left-10" : "left-0"} ${isTouched ? "bg-amber-100" : "bg-white group-hover:bg-rose-50"}`}>
-                          <span className="font-mono text-xs font-bold text-slate-900 group-hover:text-rose-600">{log.id.includes('#') ? log.id.substring(log.id.lastIndexOf('#')) : '#' + log.id}</span>
+                          {(() => {
+                            const safeLogId = String(log.id ?? '');
+                            return (
+                              <span className="font-mono text-xs font-bold text-slate-900 group-hover:text-rose-600">
+                                {safeLogId.includes('#') ? safeLogId.substring(safeLogId.lastIndexOf('#')) : '#' + safeLogId}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="px-4 py-2 text-xs font-mono font-semibold text-slate-600">{resolveLogBusinessDate(log).split(' ')[0]}</td>
                         <td className="px-4 py-2 text-xs font-mono text-slate-500">{formatSubmissionDate(log.timestamp)}</td>
@@ -1114,10 +1361,10 @@ const Auditing: React.FC<AuditingProps> = ({
                         <td className="px-3 py-2 text-right font-mono font-bold text-amber-600 text-xs">
                           {(isDynamicCostLog(log) && log.costCategory === 'C') ? maskMoney(Math.round(log.dynamicCost)) : '-'}
                         </td>
-                        <td className={`px-4 py-2 text-right font-mono font-bold text-xs ${Number(cWeightValue) < 0.8 ? 'bg-amber-100/70 text-amber-900' : 'text-amber-700 bg-amber-50/20'}`} title={Number(cWeightValue) < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
+                        <td className={`px-4 py-2 text-right font-mono font-bold text-xs ${cWeightNum !== undefined && cWeightNum < 0.8 ? 'bg-amber-100/70 text-amber-900' : 'text-amber-700 bg-amber-50/20'}`} title={cWeightNum !== undefined && cWeightNum < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
                           <span className="inline-flex items-center justify-end gap-1">
                             {cWeightValue}
-                            {Number(cWeightValue) < 0.8 && (
+                            {cWeightNum !== undefined && cWeightNum < 0.8 && (
                               <span className="px-1 py-0.2 text-[10px] bg-amber-500 text-white rounded font-bold shadow-sm" title="当前 C 权低于 0.8，请确认风险。">
                                 ⚠️ 低
                               </span>
@@ -1141,43 +1388,66 @@ const Auditing: React.FC<AuditingProps> = ({
                         </td>
                         <td className="px-6 py-2 text-center">
                           <span className="text-xs font-mono font-semibold text-slate-500 whitespace-nowrap">
-                            {log.confirmedAt ? new Date(log.confirmedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '-'}
+                            {formatConfirmedAtCell(log.confirmedAt)}
                           </span>
                         </td>
                         <td className="px-6 py-2 text-right">
                           <span className={`px-3 py-1 rounded-full text-xs font-bold ${
-                            log.status === AuditStatus.Approved ? 'bg-emerald-100 text-emerald-700' : 
+                            log.status === AuditStatus.Approved ? 'bg-emerald-100 text-emerald-700' :
+                            log.status === AuditStatus.Confirmed ? 'bg-amber-100 text-amber-700' :
                             log.status === AuditStatus.Rejected ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700'
                           }`}>
                             {formatAuditStatusLabel(log.status)}
                           </span>
                         </td>
-                        {activeTab === "consumption" && (
+                        {(activeTab === "consumption" || (activeTab === "history" && canRevokeConsume)) && (
                           <td className={`sticky right-0 z-30 border-l border-slate-200/80 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.08)] px-4 py-2 text-right ${isTouched ? "bg-amber-100" : "bg-white group-hover:bg-rose-50"}`}>
-                            <div className="flex items-center justify-end space-x-2">
+                            {log.status === AuditStatus.Pending && activeTab === "consumption" ? (
+                              <div className="flex items-center justify-end gap-2">
                                 <button
-                                    onClick={() => handleAction(log, "reject")}
-                                    disabled={processingLogIds.has(log.id) || !(log.miningId === 'SYSTEM_DEDUCTION' || log.costCategory === 'D' || log.type === RefineType.NonEffectiveHours || isProjectWritable(resources.find(r => r.id === log.miningId)))}
-                                    className="px-3 py-1.5 border border-rose-200 text-rose-600 text-xs font-bold rounded-lg hover:bg-rose-500 hover:text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                                  type="button"
+                                  onClick={() => handleAction(log, "reject")}
+                                  disabled={processingLogIds.has(log.id) || !(log.miningId === 'SYSTEM_DEDUCTION' || log.costCategory === 'D' || log.type === RefineType.NonEffectiveHours || isProjectWritable(resources.find(r => r.id === log.miningId)))}
+                                  className="px-3 py-1.5 border border-rose-200 text-rose-600 text-xs font-bold rounded-lg hover:bg-rose-500 hover:text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
                                 >
-                                    驳回
+                                  驳回
                                 </button>
                                 <button
-                                    onClick={() => setConfirmingLog(log)}
-                                    disabled={processingLogIds.has(log.id) || !(log.miningId === 'SYSTEM_DEDUCTION' || log.costCategory === 'D' || log.type === RefineType.NonEffectiveHours || isProjectWritable(resources.find(r => r.id === log.miningId)))}
-                                    className="px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-blue-600 shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                                  type="button"
+                                  onClick={() => setConfirmingLog(log)}
+                                  disabled={processingLogIds.has(log.id) || !(log.miningId === 'SYSTEM_DEDUCTION' || log.costCategory === 'D' || log.type === RefineType.NonEffectiveHours || isProjectWritable(resources.find(r => r.id === log.miningId)))}
+                                  className="px-3 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-blue-600 shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
                                 >
-                                    确权审核
+                                  确权审核
                                 </button>
-                            </div>
+                              </div>
+                            ) : canRevokeConsume && isRevocableConsumeLog(log) ? (
+                              <div className="flex items-center justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    revokeAttemptNonceRef.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+                                    setRevokingLog(log);
+                                  }}
+                                  disabled={isRevokingConsume || processingLogIds.has(log.id)}
+                                  title="撤销已确权状态，退回待确权并由服务端同步冲销相关成本包与项目权重"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 bg-rose-50 text-rose-600 text-xs font-bold rounded-lg hover:bg-rose-600 hover:text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                                  <span>撤销确权</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400 text-xs">—</span>
+                            )}
                           </td>
                         )}
                       </tr>
                     );
                   })}
-                  {(activeTab === "history" ? historyTasks.length : consumptionTasks.length) === 0 && (
+                  {(activeTab === "history" ? historyTasks.length : consumptionDisplayTasks.length) === 0 && (
                     <tr>
-                      <td colSpan={activeTab === "consumption" ? 20 : 18} className="px-6 py-16 text-center">
+                      <td colSpan={activeTab === "consumption" ? 20 : canRevokeConsume ? 19 : 18} className="px-6 py-16 text-center">
                         <div className="max-w-md mx-auto bg-slate-50/90 rounded-xl p-4 border border-dashed border-slate-200 shadow-sm">
                           <div className="w-10 h-10 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center mx-auto mb-3 font-bold text-base">
                             ✓
@@ -1239,7 +1509,7 @@ const Auditing: React.FC<AuditingProps> = ({
                     <th className={`px-4 py-2 whitespace-nowrap min-w-[88px] sticky top-0 z-40 bg-slate-100 border-r border-slate-200/80 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)] ${activeTab === "pending" ? "left-10" : "left-0"}`}>申报编号</th>
                     <th className="px-4 py-2 whitespace-nowrap min-w-[88px]">业务日期</th>
                     <th className="px-3 md:px-4 py-2 whitespace-nowrap min-w-[80px]">{TERMINOLOGY.BUSINESS_UNIT}</th>
-                    <th className="px-3 md:px-4 py-2 whitespace-nowrap min-w-[80px]">{t('mining_code', '矿山编号')}</th>
+                    <th className="px-3 md:px-4 py-2 whitespace-nowrap min-w-[80px]">{t('mining_code', '项目编号')}</th>
                     <th className="hidden md:table-cell px-4 py-2 whitespace-nowrap min-w-[88px]">{t('collector', '采集主体')}</th>
                     <th className="px-3 md:px-4 py-2 text-right whitespace-nowrap min-w-[84px]">
                       {activeTab === "linked" ? `输入${t('production_value', '产值')}` : (activeTab === "pending" ? `输入${t('revenue', '收款')}` : "输入数值")}
@@ -1264,19 +1534,13 @@ const Auditing: React.FC<AuditingProps> = ({
                         <span>操作控制</span>
                         {activeTab === "pending" && (
                           <button
+                            type="button"
                             onClick={handleBatchConfirm}
-                            disabled={isBatchConfirming || pendingConfirmableTasks.length === 0}
-                            title={
-                              pendingConfirmableTasks.length === 0
-                                ? "当前无可确权的收款记录"
-                                : selectedLogIds.size > 0
-                                  ? `批量确权已勾选的 ${selectedLogIds.size} 笔记录`
-                                  : `批量确权当前筛选的全部 ${pendingConfirmableTasks.length} 笔待处理收款`
-                            }
-                            className="inline-flex items-center space-x-1 px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs font-bold rounded-lg shadow-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            title="消耗须逐笔试算；收款可单笔直接确权"
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-600 text-xs font-bold rounded-lg transition-all cursor-pointer"
                           >
                             <CheckCheck className="w-3.5 h-3.5" />
-                            <span>批量确权{selectedLogIds.size > 0 ? ` (${selectedLogIds.size})` : ''}</span>
+                            <span>批量确权</span>
                           </button>
                         )}
                       </div>
@@ -1401,11 +1665,12 @@ const Auditing: React.FC<AuditingProps> = ({
                         <td className={`sticky right-0 z-30 border-l border-slate-200/80 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.08)] px-3 md:px-6 py-2 text-right ${cellBgClass}`}>
                           {activeTab === "pending" || (activeTab === "linked" && log.status === AuditStatus.Pending) ? (
                             <div className="flex items-center justify-end space-x-2">
-                              {log.category === RefineCategory.Value &&
-                              (log.confirmationType === "联动确权" || (log.confirmationType as any) === "自动确权") ? (
+                              {activeTab === "linked" ||
+                              (log.category === RefineCategory.Value &&
+                              (log.confirmationType === "联动确权" || (log.confirmationType as any) === "自动确权")) ? (
                                 <div className="flex flex-col items-end">
                                   <span className="text-xs font-bold text-amber-600 uppercase tracking-tight mb-1">
-                                    等待收款确权联动
+                                    等待服务端收款联动
                                   </span>
                                   <div className="flex space-x-2">
                                     <button
@@ -1421,15 +1686,15 @@ const Auditing: React.FC<AuditingProps> = ({
                                     <button
                                       disabled
                                       className="px-3 py-1.5 bg-slate-100 text-slate-400 text-xs font-bold rounded-lg cursor-not-allowed"
-                                      title="联动确权由收款联动自动执行"
+                                      title="联动确权由服务端按全项目 F.1 口径自动执行，前端只读展示"
                                     >
-                                      联动中
+                                      联动在途
                                     </button>
                                   </div>
                                 </div>
                                 ) : (
                                   <div className="flex flex-col items-end gap-1.5 w-24">
-                                    {isNpcxie && isDynamicCostLog(log) ? (
+                                    {canRevokeConsume && isDynamicCostLog(log) ? (
                                       <button
                                         onClick={() => setConfirmingLog(log)}
                                         disabled={processingLogIds.has(log.id) || !(log.miningId === 'SYSTEM_DEDUCTION' || log.costCategory === 'D' || log.type === RefineType.NonEffectiveHours || isProjectWritable(resources.find(r => r.id === log.miningId)))}
@@ -1529,7 +1794,7 @@ const Auditing: React.FC<AuditingProps> = ({
           {/* Pagination Controls */}
           {(() => {
             const currentTasksLength = activeTab === "history" ? historyTasks.length : 
-                                     activeTab === "consumption" ? consumptionTasks.length :
+                                     activeTab === "consumption" ? consumptionDisplayTasks.length :
                                      activeTab === "confirmed" ? confirmedTasks.length :
                                      activeTab === "pending" ? auditTasks.length :
                                      activeTab === "linked" ? linkedTasks.length : 0;

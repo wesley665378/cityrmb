@@ -27,16 +27,40 @@ export const fetchClientIp = async (): Promise<string> => {
   }
 };
 
-export const changePasswordApi = async (
-  userId: string,
+/**
+ * 修改本人密码：默认不向服务端透传客户端 userId，由后端从当前登录 Token 解析操作主体。
+ */
+export const changeMyPasswordApi = async (
   newPassword: string,
   oldPassword?: string
 ): Promise<any> => {
   const raw = await apiClient.post<any>('/api/auth/change-password', {
+    newPassword,
+    oldPassword,
+  });
+  return unwrapApiEnvelope(raw);
+};
+
+/**
+ * 密码修改封装：
+ * - 修改本人密码默认使用 Token 用户（不透传任意表单 userId 防越权）；
+ * - 管理员重置他人密码通过显式 options.isAdminReset 传目标 userId，最终权限校验强依赖后端鉴权（BE Auth）。
+ */
+export const changePasswordApi = async (
+  userId: string,
+  newPassword: string,
+  oldPassword?: string,
+  options?: { isAdminReset?: boolean }
+): Promise<any> => {
+  if (!options?.isAdminReset) {
+    return changeMyPasswordApi(newPassword, oldPassword);
+  }
+  // 管理员改他人密码显式入口：权限与目标校验强依赖后端鉴权，前端不作安全兜底
+  const raw = await apiClient.post<any>('/api/auth/change-password', {
     userId,
     id: userId,
     newPassword,
-    oldPassword
+    oldPassword,
   });
   return unwrapApiEnvelope(raw);
 };

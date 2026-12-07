@@ -484,52 +484,31 @@ const SystemInstructions: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* 顶部深色控制台 Header (遵从平台规范：深色顶栏，平坦卡片底色，现代企业级 B 端中枢风格) */}
-      <div className={`relative ${UI_TOKENS.RADIUS_PANEL} bg-gradient-to-br from-slate-900 to-indigo-950 p-6 md:p-8 overflow-hidden shadow-2xl border border-slate-800`}>
-        <div className="absolute top-0 right-0 w-96 h-96 bg-blue-500/10 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none"></div>
-        <div className="absolute bottom-0 left-0 w-80 h-80 bg-indigo-500/10 rounded-full blur-3xl -ml-20 -mb-20 pointer-events-none"></div>
-        
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-3">
-            <div className="flex items-center space-x-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-blue-400 animate-pulse"></span>
-              <span className="text-xs font-bold text-blue-300 uppercase tracking-widest">
-                城市守护者 · 规则与标准中枢
-              </span>
-            </div>
-            <h1 className="text-2xl md:text-3xl font-black text-white tracking-tight leading-tight">
-              {activeTab === 'instructions' ? '城市守护者价值循环 · 系统说明书' : '全平台前端标准术语表 · SSOT'}
-            </h1>
-            <p className="text-xs text-slate-400 font-medium max-w-2xl leading-relaxed">
-              统一业务模型底座、计算口径标准与前端交互文案规范，提供全平台单一事实来源（SSOT）治理。
-            </p>
-          </div>
-
-          {/* Tab 切换栏：说明正文 / 术语表 */}
-          <div className="flex bg-slate-800/80 p-1.5 rounded-xl border border-slate-700/80 shrink-0 self-start md:self-center">
-            <button 
-              onClick={() => setActiveTab('instructions')}
-              className={`flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold transition-all min-h-[36px] ${
-                activeTab === 'instructions' 
-                  ? 'bg-blue-600 text-white shadow-md' 
-                  : 'text-slate-400 hover:text-white hover:bg-slate-700/50'
-              }`}
-            >
-              <FileText size={15} />
-              <span>说明正文</span>
-            </button>
-            <button 
-              onClick={() => setActiveTab('terms')}
-              className={`flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold transition-all min-h-[36px] ${
-                activeTab === 'terms' 
-                  ? 'bg-blue-600 text-white shadow-md' 
-                  : 'text-slate-400 hover:text-white hover:bg-slate-700/50'
-              }`}
-            >
-              <Bookmark size={15} />
-              <span>术语表</span>
-            </button>
-          </div>
+      {/* 顶栏 Tab 切换栏：说明正文 / 术语表 */}
+      <div className={`flex flex-wrap items-center justify-between gap-4 bg-white p-3 md:p-4 ${UI_TOKENS.RADIUS_PANEL} border border-slate-200 shadow-xs`}>
+        <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200 shrink-0">
+          <button 
+            onClick={() => setActiveTab('instructions')}
+            className={`flex items-center space-x-2 px-4 py-1.5 rounded-lg text-xs font-bold transition-all min-h-[34px] ${
+              activeTab === 'instructions' 
+                ? 'bg-slate-900 text-white shadow-xs' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <FileText size={15} />
+            <span>说明正文</span>
+          </button>
+          <button 
+            onClick={() => setActiveTab('terms')}
+            className={`flex items-center space-x-2 px-4 py-1.5 rounded-lg text-xs font-bold transition-all min-h-[34px] ${
+              activeTab === 'terms' 
+                ? 'bg-slate-900 text-white shadow-xs' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Bookmark size={15} />
+            <span>术语表 (SSOT)</span>
+          </button>
         </div>
       </div>
 
@@ -981,7 +960,7 @@ const SystemInstructions: React.FC = () => {
                   </p>
                 </div>
                 <p className="text-slate-600 text-sm leading-relaxed">
-                  系统内所有提报点数及矿山收益在<strong>加载或确权入库时</strong>已完成了 <span className="font-bold text-slate-900">0.933 提纯提炼</span>（已扣除 6.7% 的法定损耗与税折率）。后续进行利益分红对冲、指标运算或作为 B2 成本核算时，必须严格直接引用纯净值，<span className="text-rose-600 font-bold">严禁在任何下游环节进行重复折算折减</span>。
+                  系统内所有提报点数及项目收益的 <span className="font-bold text-slate-900">0.933 提纯提炼</span>（扣除 6.7% 法定损耗与税折率）<strong>提纯在写入时完成，打开页面不再重算</strong>。后续进行利益分红对冲、指标运算或展示明细时，必须严格直接引用落库净值，<span className="text-rose-600 font-bold">严禁在任何下游环节或前端加载时进行重复折算折减</span>。
                 </p>
               </div>
               <div className="mt-4 pt-4 border-t border-slate-100 flex items-center space-x-2 text-xs font-black text-blue-600 uppercase tracking-wider">
@@ -1003,7 +982,7 @@ const SystemInstructions: React.FC = () => {
                   </p>
                 </div>
                 <p className="text-slate-600 text-sm leading-relaxed">
-                  当经营单元发生 C 级动态折损对冲、或 B2 级消耗系数变动时，折算计算扣减的基数，<strong>必须与矿山的总容量、待确权水位完全处于同一基准面之上</strong>（统一采用税后纯净积分或统一原始积分）。防止两端由于基数不对齐引起的水位高估，从而造成虚假熔断报警。
+                  当经营单元发生 C 级动态折损对冲、或 B2 级消耗系数变动时，折算计算扣减的基数，<strong>必须与项目的总容量、待确权水位完全处于同一基准面之上</strong>（统一采用税后纯净积分或统一原始积分）。防止两端由于基数不对齐引起的水位高估，从而造成虚假熔断报警。
                 </p>
               </div>
               <div className="mt-4 pt-4 border-t border-slate-100 flex items-center space-x-2 text-xs font-black text-amber-600 uppercase tracking-wider">
@@ -1029,7 +1008,7 @@ const SystemInstructions: React.FC = () => {
                   <span className="block my-2 p-2 bg-slate-50 rounded-xl font-mono text-xs text-slate-800 border border-slate-200/60 text-center font-bold">
                     Unconfirmed = Max(0, Capacity - Confirmed - Pending - Mined)
                   </span>
-                  各处看板（主仪表盘、矿山资源页、进度四象限）在计算未确权水位、进度比率时，其分母与分子取值逻辑已严格统一，防范逻辑脱节。
+                  各处看板（主仪表盘、项目资源页、进度四象限）在计算未确权水位、进度比率时，其分母与分子取值逻辑已严格统一，防范逻辑脱节。
                 </p>
               </div>
               <div className="mt-4 pt-4 border-t border-slate-100 flex items-center space-x-2 text-xs font-black text-indigo-600 uppercase tracking-wider">
@@ -1156,7 +1135,7 @@ const SystemInstructions: React.FC = () => {
             </div>
             <div className="p-6 md:p-8 space-y-6">
               <p className="text-slate-600 text-sm leading-relaxed">
-                在价值分配列表（`Distribution.tsx`）中，系统动态展示了分配给专家所负责矿山对应的两类高额专项激励包的累计剩余额度，保障分红与调节时拥有真实的数据背书：
+                在价值分配列表（`Distribution.tsx`）中，系统动态展示了分配给专家所负责项目对应的两类高额专项激励包的累计剩余额度，保障分红与调节时拥有真实的数据背书：
               </p>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1166,7 +1145,7 @@ const SystemInstructions: React.FC = () => {
                     <span className="font-black text-slate-900 text-sm">款专 2% 专项金库</span>
                   </div>
                   <p className="text-slate-500 text-xs font-bold leading-relaxed">
-                    针对分类或职责标为高级<strong>「款专」</strong>的用户行，实时穿透汇总所有由其在资源中负责的矿山（`assignedToRevenue` 为其 ID）名下的收款 2% 专项累计余额。并于行内高亮呈递“收款2%金库：{'{coll2_Sum}'}”的高对比度暗绿色徽标。
+                    针对分类或职责标为高级<strong>「款专」</strong>的用户行，实时穿透汇总所有由其在资源中负责的项目（`assignedToRevenue` 为其 ID）名下的收款 2% 专项累计余额。并于行内高亮呈递“收款2%金库：{'{coll2_Sum}'}”的高对比度暗绿色徽标。
                   </p>
                 </div>
 
@@ -1176,7 +1155,7 @@ const SystemInstructions: React.FC = () => {
                     <span className="font-black text-slate-900 text-sm">产专 5% 专项蓄水池</span>
                   </div>
                   <p className="text-slate-500 text-xs font-bold leading-relaxed">
-                    针对分类或职责标为高级<strong>「产专」</strong>的用户行，实时汇总该专家管理的矿山（`assignedToValue` 为其 ID）名下的 5% 产值专项包余额。于分配行内呈现“产值5%蓄水：{'{out5_Sum}'}”的精美琥珀色微章，控制手动超标派发。
+                    针对分类或职责标为高级<strong>「产专」</strong>的用户行，实时汇总该专家管理的项目（`assignedToValue` 为其 ID）名下的 5% 产值专项包余额。于分配行内呈现“产值5%蓄水：{'{out5_Sum}'}”的精美琥珀色微章，控制手动超标派发。
                   </p>
                 </div>
               </div>

@@ -19,13 +19,15 @@ import { useCityGuardianModal, CityGuardianModal } from '@/components/CityGuardi
 import { BusinessUnitProfitRankingTable } from '@/components/BusinessUnitProfitRankingTable';
 import { XLSX, exportWorkbook } from '@/utils/excelIo';
 import { Card, StatItem, ProgressBar } from '@/components/UI';
+import { MiningIdSelect } from '@/components/MiningIdSelect';
 import { UI_LABELS } from '@/constants/uiLabels';
 import { aggregateMiningQuadrantsFromLogs } from '@/utils/purification';
 import { PURITY_RULES, LINKED_CONFIRMATION_RULES } from '@/constants/businessRules';
-import { getPurityInfo, calculateHistoricalNetValue, getUserSalaryByMonth, computeValueOutput5Incentive, computeCollection2Incentive } from '@/utils/business';
+import { getPurityInfo, getUserSalaryByMonth } from '@/utils/business';
 import { isSalaryActiveForMonth, isNonEffectiveHoursEffective } from '@/utils/employmentStatus';
 import { getNonEffectiveHoursDeduction } from '@/utils/nonEffectiveHours';
 import { 
+  resolveLogPackageNet,
   sumConfirmedRevenuePackage, 
   sumValueConversionPackage, 
   sumIncomeProductionPackage 
@@ -64,12 +66,13 @@ interface DashboardProps {
   onSwitchTab?: (tab: string) => void;
   units: string[];
   meetingSamples?: MeetingSample[];
+  fhctzRecords?: any[];
   onSaveMeetingSample?: (sample: MeetingSample) => Promise<boolean>;
 }
 
 type PeriodType = 'month' | 'quarter' | 'half' | 'year';
 
-const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, users, resources, currentUser, transactions, onSystemAdjustment, onSwitchTab, units, meetingSamples, onSaveMeetingSample }) => {
+const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, users, resources, currentUser, transactions, onSystemAdjustment: _onSystemAdjustment, onSwitchTab, units, meetingSamples, fhctzRecords = [], onSaveMeetingSample }) => {
   const { t } = useTerms();
   const activeJzczLogs = jzczLogs?.length ? jzczLogs : logs;
   const activeAuditLogs = auditLogs?.length ? auditLogs : logs;
@@ -330,6 +333,8 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
       valueLimit: number;
       revenue2Percent: number;
       value5Percent: number;
+      hasRevenue2Percent: boolean;
+      hasValue5Percent: boolean;
     }> = {};
     
     const targetUserCenter = currentUser?.center || '未分配';
@@ -346,7 +351,9 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
               revenueLimit: 0,
               valueLimit: 0,
               revenue2Percent: 0,
-              value5Percent: 0
+              value5Percent: 0,
+              hasRevenue2Percent: false,
+              hasValue5Percent: false
             };
           }
         });
@@ -362,7 +369,9 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
               revenueLimit: 0,
               valueLimit: 0,
               revenue2Percent: 0,
-              value5Percent: 0
+              value5Percent: 0,
+              hasRevenue2Percent: false,
+              hasValue5Percent: false
             };
           }
         });
@@ -378,7 +387,9 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
               revenueLimit: 0,
               valueLimit: 0,
               revenue2Percent: 0,
-              value5Percent: 0
+              value5Percent: 0,
+              hasRevenue2Percent: false,
+              hasValue5Percent: false
             };
           }
         });
@@ -393,7 +404,9 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
               revenueLimit: 0,
               valueLimit: 0,
               revenue2Percent: 0,
-              value5Percent: 0
+              value5Percent: 0,
+              hasRevenue2Percent: false,
+              hasValue5Percent: false
             };
           }
         });
@@ -417,7 +430,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
             const sal = getUserSalaryByMonth(u, m);
             matchedCenters.forEach(centerName => {
               if (!centers[centerName]) {
-                centers[centerName] = { name: centerName, value: 0, revenueLimit: 0, valueLimit: 0, revenue2Percent: 0, value5Percent: 0 };
+                centers[centerName] = { name: centerName, value: 0, revenueLimit: 0, valueLimit: 0, revenue2Percent: 0, value5Percent: 0, hasRevenue2Percent: false, hasValue5Percent: false };
               }
               centers[centerName].value += sal;
             });
@@ -446,7 +459,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
       const deduction = getNonEffectiveHoursDeduction(l);
       matchedCenters.forEach(centerName => {
         if (!centers[centerName]) {
-          centers[centerName] = { name: centerName, value: 0, revenueLimit: 0, valueLimit: 0, revenue2Percent: 0, value5Percent: 0 };
+          centers[centerName] = { name: centerName, value: 0, revenueLimit: 0, valueLimit: 0, revenue2Percent: 0, value5Percent: 0, hasRevenue2Percent: false, hasValue5Percent: false };
         }
         centers[centerName].value -= deduction;
       });
@@ -475,7 +488,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
 
         targetCentersForResource.forEach(centerName => {
           if (!centers[centerName]) {
-            centers[centerName] = { name: centerName, value: 0, revenueLimit: 0, valueLimit: 0, revenue2Percent: 0, value5Percent: 0 };
+            centers[centerName] = { name: centerName, value: 0, revenueLimit: 0, valueLimit: 0, revenue2Percent: 0, value5Percent: 0, hasRevenue2Percent: false, hasValue5Percent: false };
           }
           
           if (hasAnyQuota) {
@@ -523,27 +536,22 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
           }
         });
 
-        // Calculate period-based extraction
-        const miningLogs = periodLogs.filter(l => l.miningId === r.id && (l.status === AuditStatus.Confirmed || l.status === AuditStatus.Approved));
-        
-        const revLogs = miningLogs.filter(l => l.category === RefineCategory.Revenue);
-        const valLogs = miningLogs.filter(l => l.category === RefineCategory.Value);
-        
-        // 收款专项计提 (2%) = amount × 2%（含款专且不含经管员，不乘 C权、B2权）
-        const rev2 = revLogs.reduce((sum, l) => {
-          const u = users.find(user => user.id === l.recordedCollectorId || user.userId === l.recordedCollectorId);
-          return sum + computeCollection2Incentive(l, u);
-        }, 0);
-        // 产值专项计提 (5%) = amount × 5%（仅初产专/中产专触发，中产专也是5%，不乘 C权、B2权）
-        const val5 = valLogs.reduce((sum, l) => {
-          const u = users.find(user => user.id === l.recordedCollectorId || user.userId === l.recordedCollectorId);
-          return sum + computeValueOutput5Incentive(l, u);
-        }, 0);
-        
+        // 5%/2% 专项激励：仅读取服务端落库矿山字段，禁止前端按流水重算
+        const hasRev2 = typeof r.incentiveCollection2 === 'number' && Number.isFinite(r.incentiveCollection2);
+        const hasVal5 = typeof r.incentiveOutput5 === 'number' && Number.isFinite(r.incentiveOutput5);
+        const rev2 = hasRev2 ? Number(r.incentiveCollection2) : 0;
+        const val5 = hasVal5 ? Number(r.incentiveOutput5) : 0;
+
         targetCentersForResource.forEach(centerName => {
           if (centers[centerName]) {
-            centers[centerName].revenue2Percent += rev2;
-            centers[centerName].value5Percent += val5;
+            if (hasRev2) {
+              centers[centerName].revenue2Percent += rev2;
+              centers[centerName].hasRevenue2Percent = true;
+            }
+            if (hasVal5) {
+              centers[centerName].value5Percent += val5;
+              centers[centerName].hasValue5Percent = true;
+            }
           }
         });
       });
@@ -588,8 +596,16 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
       const isPending = l.status === AuditStatus.Pending;
 
       if (isInPeriod) {
-        const netValue = calculateHistoricalNetValue(l, resources, users);
+        const netValue = resolveLogPackageNet(l);
         const logAmount = l.amount ? Math.round(l.amount) : Math.round(l.dynamicCost || 0);
+        const isSystemFallback =
+          l.confirmationType === '系统兜底确权' ||
+          (l.confirmationType as any) === '统筹补足' ||
+          l.miningId === 'RESERVOIR' ||
+          isDynamicCostLog(l);
+        const isLinkedPendingValue =
+          isPending &&
+          (l.confirmationType === '联动确权' || (l.confirmationType as any) === '联动' || (l as any).isLinkage === true);
 
         if (isApproved) {
           if (l.category === RefineCategory.Revenue) {
@@ -607,12 +623,14 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
           if (l.category === RefineCategory.Value) valueConfirmedAmount += logAmount;
         }
 
-        if (isConfirmed || isApproved) {
-          if (l.category === RefineCategory.Revenue && l.amount > 0) {
+        if (!isSystemFallback) {
+          if (l.category === RefineCategory.Revenue && isConfirmed) {
             revenueNetConfirmed += netValue;
-            platformCoordinationPool += (logAmount * 0.2);
+            platformCoordinationPool += (netValue * 0.2);
           }
-          if (l.category === RefineCategory.Value && l.amount > 0) valueNetConfirmed += netValue;
+          if (l.category === RefineCategory.Value && (isConfirmed || isLinkedPendingValue)) {
+            valueNetConfirmed += netValue;
+          }
         }
 
         if (isPending) {
@@ -658,8 +676,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
           if (l.costCategory === 'B' && l.valueConsumptionMode === 'B1') b1Costs += l.dynamicCost;
           if (l.costCategory === 'B' && l.valueConsumptionMode === 'B2') b2Costs += l.dynamicCost;
           if (l.costCategory === 'C') {
-            const netValue = calculateHistoricalNetValue(l, resources, users);
-            cCosts += Math.abs(netValue);
+            cCosts += Math.abs(Number(l.dynamicCost ?? l.netValue ?? 0));
           }
         }
 
@@ -715,32 +732,43 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
     }
     const operatingLoss = aCosts + b1Costs + b2Costs + cCostsDynamic;
 
-    // 4. 已产出总奖金池 (totalBonusPool) - 遍历并累加全量采集专家的【专项计提】
-    let totalRedundancySum = 0;
-    users.forEach(u => {
-      const uLogs = activeAuditLogs.filter(l => 
-        l.recordedCollectorId === u.id && 
-        (l.status === AuditStatus.Approved || l.status === AuditStatus.Confirmed) && 
-        isDateInRange(resolveLogBusinessDate(l), periodRange.startDateStr, periodRange.endDateStr)
+    // 4. 公司层 5%/2% 专项激励：直接累加已加载矿山的 incentiveOutput5 与 incentiveCollection2（禁止浏览器端本地重算）
+    const hasMineralIncentiveData =
+      Array.isArray(resources) &&
+      resources.length > 0 &&
+      resources.some(
+        r => r && (typeof r.incentiveOutput5 === 'number' || typeof r.incentiveCollection2 === 'number')
       );
-      
-      const kuanContribution = uLogs.reduce((sum, l) => sum + computeCollection2Incentive(l, u), 0);
-      const chanContribution = uLogs.reduce((sum, l) => sum + computeValueOutput5Incentive(l, u), 0);
-      
-      totalRedundancySum += (kuanContribution + chanContribution);
-    });
-    const totalBonusPool = totalRedundancySum;
+    const totalBonusPool = hasMineralIncentiveData
+      ? resources.reduce(
+          (sum, r) => sum + (Number(r?.incentiveOutput5) || 0) + (Number(r?.incentiveCollection2) || 0),
+          0
+        )
+      : 0;
 
     // For backward compatibility on detailed panels (legacy bonus metrics)
     const inboundValueConversionPackage = valueWater; 
     const valueBonusPool = Math.max(0, inboundValueConversionPackage - valueSalaryPackage - b1Costs);
     const revenueBonusPool = Math.max(0, revenueWater - revenueSalaryPackage - aCosts);
 
-    // 5. 平台统筹留用池 (platformCoordinationPool) - 已包含在入库收入日志中，强制按 20% 风控刚性提取沉淀
+    // 5. 平台统筹留用池 (platformCoordinationPool) - 按已确权收款包 20% 提取
     platformCoordinationPool = revenueStored * 0.20;
 
-    // 6. 最终分红池结余（纯业务盈余）公式
-    const fhctzCost = totalIncomeWater < rigidSalaryPackage ? (rigidSalaryPackage - totalIncomeWater) : 0;
+    // 6. 统筹补足只读：从 GET /api/workspace 的 fhctz / dividendPoolAdjustments 读取状态「已执行」的 FH-YYYY-MM 记录
+    const executedFhctzRecords = (fhctzRecords || []).filter((rec: any) => {
+      if (!rec) return false;
+      const idStr = String(rec.id ?? '').trim();
+      const statusStr = String(rec.status ?? '').trim();
+      return statusStr === '已执行' && monthsInPeriod.some(m => idStr === `FH-${m}`);
+    });
+    const hasExecutedFhctz = executedFhctzRecords.length > 0;
+    const executedFhctzAmount = executedFhctzRecords.reduce(
+      (sum: number, rec: any) => sum + (Number(rec.amount) || 0),
+      0
+    );
+    const estimatedShortfallHint = totalIncomeWater < rigidSalaryPackage ? (rigidSalaryPackage - totalIncomeWater) : 0;
+    // 正式扣减只采信服务端已落库的已执行记录；未落库差额仅作只读提示，不作已执行扣减
+    const fhctzCost = hasExecutedFhctz ? executedFhctzAmount : 0;
     const dividendPoolRaw = Math.max(0, totalStoredWater - rigidSalaryPackage - operatingLoss - totalBonusPool - platformCoordinationPool);
     const dividendPool = Math.max(0, dividendPoolRaw - fhctzCost);
     const reservoirInflow = totalStoredWater;
@@ -784,7 +812,8 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
     const categoryStats = [...revenueQuadrantStats, ...valueQuadrantStats];
 
     return {
-      revenueWater, valueWater, incomeWaterPool, totalIncomeWater, rigidSalaryPackage, operatingLoss, totalRigidExpenses, valueBonusPool, revenueBonusPool, dividendPool, fhctzCost,
+      revenueWater, valueWater, incomeWaterPool, totalIncomeWater, rigidSalaryPackage, operatingLoss, totalRigidExpenses, valueBonusPool, revenueBonusPool, dividendPool,
+      fhctzCost, hasExecutedFhctz, estimatedShortfallHint, hasMineralIncentiveData,
       revenueGross: revenueGrossAmount, valueGross: valueGrossAmount, aCosts, b1Costs, b2Costs, cCosts, totalSalaryFlow,
       collectorStats, categoryStats, revenueQuadrantStats, valueQuadrantStats, totalRigidDeduction, reservoirInflow,
       totalValueInitial, totalRevenueInitial, totalMinedRevenue, totalMinedValue,
@@ -792,50 +821,27 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
       totalBonusPool, acceptancePool: totalBonusPool, revenueStored, valueStored
     };
 
-  }, [activeJzczLogs, activeAuditLogs, periodRange, totalSalaryFlow, resources, users, currentUser, sourceView, transactions, isManager]);
+  }, [activeJzczLogs, activeAuditLogs, periodRange, totalSalaryFlow, resources, users, currentUser, sourceView, transactions, isManager, fhctzRecords]);
 
-  // 统筹池兜底操作：须用户明确确认后写库，杜绝 useEffect 静默执行
+  // 统筹补足只读说明：正式补足由服务端月度任务写入 fhctz（FH-YYYY-MM，状态已执行），前端禁止插入系统兜底流水
   const handleTriggerCoordinationAdjustment = useCallback(() => {
-    const rigidSalaryPackage = waterMetrics.rigidSalaryPackage;
-    const incomeWaterPool = waterMetrics.incomeWaterPool;
-    const netBalance = incomeWaterPool - rigidSalaryPackage;
+    const executedInfo = waterMetrics.hasExecutedFhctz
+      ? `本期服务端已落库统筹补足额：${formatMoney(waterMetrics.fhctzCost)}（状态：已执行）`
+      : waterMetrics.estimatedShortfallHint > 0
+      ? `本期参考差额（尚未落库）：${formatMoney(waterMetrics.estimatedShortfallHint)}（刚性工资包 ${formatMoney(waterMetrics.rigidSalaryPackage)} − 收产包 ${formatMoney(waterMetrics.incomeWaterPool)}）`
+      : `当前收产包 (${formatMoney(waterMetrics.incomeWaterPool)}) 已覆盖刚性工资包 (${formatMoney(waterMetrics.rigidSalaryPackage)})，暂无补足差额。`;
 
-    if (netBalance >= 0) {
-      showAlert(`当前收产包 (${formatMoney(incomeWaterPool)}) 足以覆盖刚性工资包 (${formatMoney(rigidSalaryPackage)})，无资金缺口 (差额 +${formatMoney(netBalance)})，无需执行统筹兜底。`);
-      return;
-    }
-
-    const amountToInject = Math.abs(netBalance);
-    showConfirm(
-      `确定执行【统筹池兜底注入】操作？\n\n• 刚性工资包：${formatMoney(rigidSalaryPackage)}\n• 当前收产包：${formatMoney(incomeWaterPool)}\n• 兜底缺口数值：${formatMoney(amountToInject)}\n\n确认后将从统筹池向收产包流入 ${formatMoney(amountToInject)} 注入积分。`,
-      () => {
-        if (onSystemAdjustment) {
-          const newLog = {
-            id: `J${(Date.now() % 100000000).toString().padStart(8, '0')}`,
-            miningId: '统筹池',
-            rankId: 'system',
-            category: RefineCategory.Revenue,
-            type: RefineType.Enterprise,
-            amount: amountToInject,
-            rawAmount: amountToInject,
-            dynamicCost: 0,
-            costCategory: undefined,
-            netValue: amountToInject,
-            timestamp: Date.now(),
-            status: AuditStatus.Approved,
-            confirmationType: '系统兜底确权'
-          };
-          const details = `统筹兜底处理：统筹池向收产包流入 ${formatMoney(amountToInject)} 收款积分。操作前：刚性工资包=${formatMoney(rigidSalaryPackage)}，收产包=${formatMoney(incomeWaterPool)}，差额=${formatMoney(netBalance)}`;
-          onSystemAdjustment(newLog as any, details);
-          toast.success(`统筹兜底注入成功：已注入 ${formatMoney(amountToInject)} 收款积分`);
-          toast.success(`统筹兜底资金注入成功！已向收产包注入 ${formatMoney(amountToInject)} 收款积分。`);
-        }
-      },
-      undefined,
-      '确认注入',
-      '取消'
+    showAlert(
+      `【统筹补足 · 只读说明】\n\n${executedInfo}\n\n统筹补足差额由服务端月度任务在每月 3 日后自动核算并写入上一自然月（表 fhctz，单号 FH-YYYY-MM，状态「已执行」）。前端仅作只读展示，不支持手动执行统筹兜底注入。`
     );
-  }, [waterMetrics.rigidSalaryPackage, waterMetrics.incomeWaterPool, onSystemAdjustment, showAlert, showConfirm]);
+  }, [
+    waterMetrics.hasExecutedFhctz,
+    waterMetrics.fhctzCost,
+    waterMetrics.estimatedShortfallHint,
+    waterMetrics.rigidSalaryPackage,
+    waterMetrics.incomeWaterPool,
+    showAlert,
+  ]);
 
   // --- 会务留样与报告状态管理 ---
   const isSampleSupported = periodType === 'month' || periodType === 'quarter';
@@ -978,7 +984,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
       [7, '平台统筹留用池 (Platform Pool)', coordPool, '已确权收款20%提取与分红沉淀，用于刚性补足与对冲'],
       [8, '分红池纯结余 (Dividend Pool)', divPool, '覆盖成本与承兑后的净盈余沉淀（80%二次分配，20%注入统筹池）'],
       [9, '组织造血能力（对冲） (蓄水入库 / 刚性支出)', `${reservoirInflowVal} / ${isCostVisible ? totalRigidExpensesVal : '***'}`, '入库总蓄水对冲刚性底线开支能力比率'],
-      [10, '全盘加权含金量 (%)', `${purityVal}%`, '全盘矿山资源与流水加权综合含金量评估']
+      [10, '全盘加权含金量 (%)', `${purityVal}%`, '全盘项目资源与流水加权综合含金量评估']
     ];
 
     const wb = XLSX.utils.book_new();
@@ -1057,46 +1063,33 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
 
   return (
     <div className="w-full space-y-4 md:space-y-6 animate-in fade-in duration-700">
-      {/* Custom Banner Header - Moved to Top */}
-      <div className={`bg-[#0f2b46] text-white px-6 md:px-8 py-5 md:py-6 flex flex-col items-center justify-center gap-2 md:gap-4 relative overflow-hidden ${UI_TOKENS.RADIUS_PANEL} shadow-xl`}>
-        <div className="absolute inset-0 bg-gradient-to-b from-white/5 to-transparent pointer-events-none"></div>
-        
-        {/* Title Area */}
-        <div className="flex flex-col items-center text-center z-10 w-full">
-          <div className="flex flex-col items-center gap-2 mb-2 md:mb-4">
-            <div className="flex items-center gap-2">
-              <h2 className="text-xl md:text-2xl lg:text-3xl font-black tracking-widest drop-shadow-lg">六元价值循环经营模型</h2>
-              <button onClick={() => setShowDefinition(true)} className="text-blue-200 hover:text-white transition-colors">
-                <Info size={20} />
-              </button>
-              <CostPrivacyToggle className="ml-2 bg-white/10 text-white border-white/20 hover:bg-white/20" />
-            </div>
-          </div>
-          <div className="flex items-center justify-center gap-4 w-full px-4 md:px-8 mt-1">
-            <p className="text-xs md:text-sm lg:text-base font-medium tracking-[0.05em] md:tracking-[0.1em] text-blue-50 drop-shadow">核心理念：资源循环·动态平衡·可持续发展</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Optimized Header Layout */}
-      <div className="bg-white p-3 md:p-4 rounded-2xl md:rounded-3xl border border-slate-100 shadow-sm space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-            <span className="text-xs font-black text-slate-800 tracking-wider">经营看板控制台</span>
+      {/* 顶栏筛选与留样操作工具条 */}
+      <div className="bg-white p-3 md:p-4 rounded-2xl border border-slate-200/80 shadow-xs space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-50 rounded-xl border border-slate-200">
-              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">统计周期</span>
-              <span className="text-xs font-black text-blue-600">{currentPeriodLabel}</span>
+              <span className="text-xs font-medium text-slate-500">统计周期</span>
+              <span className="text-xs font-bold text-blue-600">{currentPeriodLabel}</span>
             </div>
+            <button
+              onClick={() => setShowDefinition(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 transition-colors"
+              title="查看经营规则说明书"
+            >
+              <Info size={14} className="text-blue-600" />
+              <span>模型说明</span>
+            </button>
+            <CostPrivacyToggle />
           </div>
 
           {/* Right: Year Selector & Period Type Selector */}
           <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-2 h-10">
-              <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest pl-1">年份</span>
+            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-2.5 h-9">
+              <span className="text-xs font-medium text-slate-500 pl-0.5">年份</span>
               <select 
                 value={selectedYear}
                 onChange={(e) => setSelectedYear(parseInt(e.target.value))}
-                className="bg-transparent border-none outline-none font-black text-xs text-slate-900 cursor-pointer"
+                className="bg-transparent border-none outline-none font-bold text-xs text-slate-900 cursor-pointer"
               >
                 {[...Array(5)].map((_, i) => {
                   const y = new Date().getFullYear() - 2 + i;
@@ -1104,13 +1097,13 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                 })}
               </select>
             </div>
-            <div className="flex bg-slate-100 p-1 rounded-2xl border border-slate-200 shadow-inner">
+            <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
                {(['month', 'quarter', 'half', 'year'] as const).map((p) => (
                  <button
                    key={p}
                    onClick={() => setPeriodType(p)}
-                   className={`px-4 md:px-6 py-2 rounded-xl text-[10px] font-black tracking-widest transition-all whitespace-nowrap ${
-                     periodType === p ? 'bg-white text-slate-900 shadow-md scale-105' : 'text-slate-400 hover:text-slate-600'
+                   className={`px-3.5 md:px-5 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${
+                     periodType === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                    }`}
                  >
                    {p === 'month' ? '月度' : p === 'quarter' ? '季度' : p === 'half' ? '半年度' : '年度'}
@@ -1566,14 +1559,23 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                     <span>{t('value_flow_sandbox', '价值流转沙盘')}</span>
                   </div>
                 </div>
-                {waterMetrics.incomeWaterPool < waterMetrics.rigidSalaryPackage && (
+                {(waterMetrics.hasExecutedFhctz || waterMetrics.estimatedShortfallHint > 0) && (
                   <button
+                    type="button"
                     onClick={handleTriggerCoordinationAdjustment}
-                    className="px-3 py-1 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white rounded-lg text-[10px] md:text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all transform active:scale-95 cursor-pointer"
-                    title="收产包低于刚性工资包，点击执行统筹池兜底注入（须弹窗确认）"
+                    className={`px-3 py-1 rounded-lg text-[10px] md:text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all cursor-pointer ${
+                      waterMetrics.hasExecutedFhctz
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        : 'bg-slate-700 hover:bg-slate-800 text-white'
+                    }`}
+                    title="统筹补足由服务端月度任务自动写入 fhctz，点击查看只读说明"
                   >
                     <span>🛡️</span>
-                    <span>执行统筹兜底注入 (缺口: {formatMoney(waterMetrics.rigidSalaryPackage - waterMetrics.incomeWaterPool)})</span>
+                    <span>
+                      {waterMetrics.hasExecutedFhctz
+                        ? `统筹补足(已落库): ${formatMoney(waterMetrics.fhctzCost)}`
+                        : `参考差额(尚未落库): ${formatMoney(waterMetrics.estimatedShortfallHint)}`}
+                    </span>
                   </button>
                 )}
               </div>
@@ -1662,11 +1664,11 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                 className="water-pool pool-tongchou text-white shadow-md cursor-pointer group flex flex-col items-center justify-center p-3" 
                 style={{ left: '483px', top: '220px', width: '234px', height: '110px', position: 'absolute', animationDelay: '-1s' }}
                 onClick={handleTriggerCoordinationAdjustment}
-                title="统筹池：点击可执行统筹兜底资金注入（须弹窗确认）"
+                title="统筹补足由服务端每月 3 日后自动核算写入 fhctz，点击查看只读说明"
               >
                 <h4 className="text-xs md:text-sm font-black mb-1 relative z-10 drop-shadow-xs leading-tight whitespace-nowrap text-purple-100 uppercase tracking-wide">统筹池</h4>
                 <div className="text-sm md:text-base font-black font-mono relative z-10 drop-shadow-xs leading-tight whitespace-nowrap">{formatMoney(displayPlatformCoordinationPool)}</div>
-                <div className="text-[9px] font-bold text-purple-200 bg-black/30 px-2.5 py-0.5 rounded-full border border-white/20 mt-1.5 tracking-tight group-hover:bg-white group-hover:text-purple-700 transition-colors whitespace-nowrap">点击兜底注入</div>
+                <div className="text-[9px] font-bold text-purple-200 bg-black/30 px-2.5 py-0.5 rounded-full border border-white/20 mt-1.5 tracking-tight group-hover:bg-white group-hover:text-purple-700 transition-colors whitespace-nowrap">统筹补足说明（只读）</div>
               </div>
 
               {/* 1. 收产包 */}
@@ -1731,7 +1733,9 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                 style={{ left: '920px', top: '40px', width: '234px', height: '125px', position: 'absolute', animationDelay: '-3s' }}
               >
                 <h4 className="text-xs md:text-sm font-black mb-1 relative z-10 drop-shadow-xs leading-tight whitespace-nowrap text-emerald-100 uppercase tracking-wide">奖金池</h4>
-                <div className="text-sm md:text-base font-black font-mono relative z-10 drop-shadow-xs leading-tight whitespace-nowrap">{formatMoney(displayTotalBonusPool)}</div>
+                <div className="text-sm md:text-base font-black font-mono relative z-10 drop-shadow-xs leading-tight whitespace-nowrap">
+                  {isViewingSample || waterMetrics.hasMineralIncentiveData ? formatMoney(displayTotalBonusPool) : '—'}
+                </div>
               </div>
 
               {/* 5. 承兑池 */}
@@ -1740,7 +1744,9 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                 style={{ left: '920px', top: '360px', width: '234px', height: '125px', position: 'absolute', animationDelay: '-4s' }}
               >
                 <h4 className="text-xs md:text-sm font-black mb-1 relative z-10 drop-shadow-xs leading-tight whitespace-nowrap text-amber-100 uppercase tracking-wide">承兑池</h4>
-                <div className="text-sm md:text-base font-black font-mono relative z-10 drop-shadow-xs leading-tight whitespace-nowrap">{formatMoney(displayTotalBonusPool)}</div>
+                <div className="text-sm md:text-base font-black font-mono relative z-10 drop-shadow-xs leading-tight whitespace-nowrap">
+                  {isViewingSample || waterMetrics.hasMineralIncentiveData ? formatMoney(displayTotalBonusPool) : '—'}
+                </div>
               </div>
 
               {/* 6. 分红池 */}
@@ -1752,11 +1758,15 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                 <div className="text-sm md:text-base font-black font-mono relative z-10 drop-shadow-xs leading-tight text-center whitespace-nowrap">
                   {formatMoney(displayDividendPool)}
                 </div>
-                {waterMetrics.fhctzCost > 0 && (
+                {waterMetrics.hasExecutedFhctz && waterMetrics.fhctzCost > 0 ? (
                   <div className="text-[8px] md:text-[9px] font-bold text-amber-300 relative z-10 uppercase tracking-tighter leading-tight whitespace-nowrap mt-1">
-                    统筹补足: {formatMoney(waterMetrics.fhctzCost)}
+                    统筹补足(已落库): {formatMoney(waterMetrics.fhctzCost)}
                   </div>
-                )}
+                ) : waterMetrics.estimatedShortfallHint > 0 ? (
+                  <div className="text-[8px] md:text-[9px] font-bold text-slate-200 relative z-10 tracking-tighter leading-tight whitespace-nowrap mt-1">
+                    参考差额(尚未落库): {formatMoney(waterMetrics.estimatedShortfallHint)}
+                  </div>
+                ) : null}
               </div>
 
               {/* SVG Labels Badges (Overlay with crisp background pills & drop shadows) */}
@@ -1862,20 +1872,20 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                                         <Info size={10} className="text-blue-400 cursor-help" />
                                       </InfoTip>
                                     </div>
-                                    <span className="text-xs font-black text-blue-900 font-mono">{formatMoney(c.value5Percent)}</span>
+                                    <span className="text-xs font-black text-blue-900 font-mono">{c.hasValue5Percent ? formatMoney(c.value5Percent) : '—'}</span>
                                   </div>
                                   <div className="flex items-center justify-between bg-white/80 px-2 py-1 rounded-lg border border-blue-100/70 shadow-2xs">
                                     <div className="flex items-center gap-1">
                                       <span className="text-[8px] text-blue-700 font-bold whitespace-nowrap">收款专项计提</span>
                                       <InfoTip 
                                         title="收款专项计提" 
-                                        content="收款专项计提 = 已确权收款 × 2%。含款专且不含经管员，不乘C权、B2权。"
+                                        content="以服务端落库矿山字段为准，无数据时显示 —。"
                                         placement="top"
                                       >
                                         <Info size={10} className="text-blue-400 cursor-help" />
                                       </InfoTip>
                                     </div>
-                                    <span className="text-xs font-black text-blue-900 font-mono">{formatMoney(c.revenue2Percent)}</span>
+                                    <span className="text-xs font-black text-blue-900 font-mono">{c.hasRevenue2Percent ? formatMoney(c.revenue2Percent) : '—'}</span>
                                   </div>
                                 </div>
                               </div>
@@ -1965,7 +1975,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
         </div>
       </Card>
 
-              {/* 资产状态监控 (收款/产值价值流) */}
+              {/* 资产状态监控 (价值动态流（收款轨/产值轨）) */}
       <div className="lg:col-span-12">
         <div className={`bg-white ${UI_TOKENS.RADIUS_PANEL} border border-slate-100 shadow-xl p-4 md:p-6`}>
           <div className="flex flex-col md:flex-row md:items-center justify-between mb-8 md:mb-10 gap-6">
@@ -1983,20 +1993,16 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
               
               <div className="flex items-center gap-2">
                 <div className="h-8 w-px bg-slate-200 hidden md:block"></div>
-                <div className="relative group">
-                  <select 
+                <div className="relative group min-w-[220px]">
+                  <MiningIdSelect
+                    resources={filteredResources}
                     value={selectedMiningId}
-                    onChange={(e) => setSelectedMiningId(e.target.value)}
-                    className="appearance-none bg-white border border-slate-200 rounded-md pl-3 pr-9 py-2 text-[13px] font-bold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 transition-all cursor-pointer h-10 min-w-[160px]"
-                  >
-                    <option value="">🎯 全盘资产流转</option>
-                    {filteredResources.map(r => (
-                      <option key={r.id} value={r.id}>{r.id} | {r.types[0]}</option>
-                    ))}
-                  </select>
-                  <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400">
-                    <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
-                  </div>
+                    onChange={setSelectedMiningId}
+                    allowClear
+                    clearOptionLabel="🎯 全盘资产流转"
+                    placeholder="🎯 全盘资产流转"
+                    emptyPlaceholder="暂无项目"
+                  />
                 </div>
               </div>
             </div>
@@ -2201,7 +2207,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200">
-                    <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">矿山</th>
+                    <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">项目</th>
                     <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">经营成色</th>
                     <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">{UI_LABELS.VALUE_RAIL} (待/已/未/入)</th>
                     <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">{UI_LABELS.REVENUE_RAIL} (待/已/未/入)</th>

@@ -3,15 +3,15 @@ export { SYS_C, SYS_B2, LEGACY_SYSTEM_B2 } from '../types';
 export const LINKED_CONFIRMATION_RULES = {
   title: "联动确权规则",
   autoConversion: {
-    title: "自动转换机制 (联动确权)",
-    description: "作用域：同一矿山(miningId)下，不跨矿。触发：收款提报、确权或产值提报时重算。",
-    formula: "转换额度 = min(待确权产值总和, max(0, 已确权收款总和 - 已确权产值总和))",
-    boundaryCondition: "边界条件：若 (矿山款初 - 已确权产值总和) <= 0，则 转换额度 = 0",
+    title: "自动转换机制 (联动确权 · 服务端 F.1)",
+    description: "作用域：同一项目(miningId)全量口径，不跨项目、不随前端筛窗切片。由服务端在收款确权或执行联动接口时统一核算并落库。",
+    formula: "可转额度 = min(待联动池, max(0, 已确权收款 - 已确权产值))（≤ 0.01 视为正常挂起）",
+    boundaryCondition: "边界条件：若 (项目款初 - 已确权产值) <= 0，则可转额度 = 0",
     definitions: {
-      pendingValueSum: "待确权产值总和：该矿山下，产值类且状态为待确权的流水之和。",
-      confirmedRevenueSum: "已确权收款总和：该矿山下，收款类且状态为已确权的流水之和。",
-      confirmedValueSum: "已确权产值总和：该矿山下，产值类状态为已确权的流水之和。",
-      revenueCapacity: "矿山款初：MiningResource.revenueCapacity"
+      pendingValueSum: "待联动池：该项目下产值类、状态为待确权且 confirmationType 为联动确权（兼容自动确权）的流水合计。",
+      confirmedRevenueSum: "已确权收款：该项目下已确权收款创造流水合计（入库不计入）。",
+      confirmedValueSum: "已确权产值：该项目下已确权产值创造流水合计（入库不计入）。",
+      revenueCapacity: "项目款初：max(initialRevenueLimit, initialRevenueCapacity, revenueCapacity)（非款当）"
     }
   },
   warehousing: {

@@ -2,7 +2,6 @@ import { UI_TOKENS } from '../src/constants/uiTokens';
 import React, { useState, useMemo, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 
-import { TIER_COEFFICIENTS } from "../src/constants/coefficients";
 import { calculateBonusAllocation, calculateBonusAllocationForMonths, isExpertCategory, aggregateUserMonthMetrics } from "../src/utils/bonusAllocation";
 import { isCenterManagerUser, centerMatch } from "../src/utils/centerScope";
 import { parseCenterList, businessUnitLabelsEqual } from "../src/utils/purification";
@@ -36,6 +35,7 @@ import { canExportExcel, getExportButtonTitle, EXPORT_DISABLED_TOOLTIP } from ".
 import { CityGuardianModal, useCityGuardianModal } from "../src/components/CityGuardianModal";
 import { useCostPrivacy } from "../src/hooks/useCostPrivacy";
 import { SealedDividendTable } from "../src/components/SealedDividendTable";
+import { MiningIdSelect } from "../src/components/MiningIdSelect";
 import {
   TrendingUp,
   Wallet,
@@ -131,7 +131,7 @@ interface BonusCalculation {
   baseValuePending?: number;
   personalIncentiveStatus?: string;
   teamDividendStatus?: string;
-  cWeight: number;
+  cWeight?: number;
   centerLevelBonus?: number;
   unitRedundancy?: number;
   theoreticalBonus?: number;
@@ -424,8 +424,6 @@ const Distribution: React.FC<DistributionProps> = ({
   const { isCostVisible, toggleCostVisible, maskMoney, maskText } = useCostPrivacy();
   const toggleCostVisibility = toggleCostVisible;
 
-  const C_WEIGHT = TIER_COEFFICIENTS.BASE_LOSS; // 系统默认 C 对冲权重
-
   const distributionData = useMemo(() => {
     // 1. 服务端 SSOT（线上模式且单月查询）：以 GET /api/distribution 返回的 experts / distribution 为单一事实来源
     if (!isLocalEmbedded && serverDistribution && serverDistribution.length > 0 && !startDate && !endDate) {
@@ -529,12 +527,12 @@ const Distribution: React.FC<DistributionProps> = ({
           yearlyIncomeConfirmed: baseValueConfirmed,
           yearlyBonusApproved: item.yearlyBonusApproved ?? theoreticalBonus,
 
-          cWeight: TIER_COEFFICIENTS.BASE_LOSS,
+          cWeight: typeof item.cWeight === "number" ? item.cWeight : undefined,
           salaryPackage,
           details: userLogsMonthly,
 
-          personalIncentiveStatus: currentSurplus > 0 ? "已激活超额价值分享" : "入库任务进行中",
-          teamDividendStatus: currentSurplus > 0 ? "已激活超额价值分享" : "入库任务进行中",
+          personalIncentiveStatus: currentSurplus > 0 ? "已激活超额价值分享" : "入库任务推进中",
+          teamDividendStatus: currentSurplus > 0 ? "已激活超额价值分享" : "入库任务推进中",
         };
       });
     }
@@ -788,12 +786,12 @@ const Distribution: React.FC<DistributionProps> = ({
           yearlyIncomeConfirmed: yearlyBaseValConfirmed,
           yearlyBonusApproved: yearlyBonusApprovedVal,
 
-          cWeight: TIER_COEFFICIENTS.BASE_LOSS,
+          cWeight: undefined,
           salaryPackage,
           details: userLogsMonthly,
 
-          personalIncentiveStatus: currentSurplusConfirmed > 0 ? "已激活超额价值分享" : "入库任务进行中",
-          teamDividendStatus: currentSurplusConfirmed > 0 ? "已激活超额价值分享" : "入库任务进行中",
+          personalIncentiveStatus: currentSurplusConfirmed > 0 ? "已激活超额价值分享" : "入库任务推进中",
+          teamDividendStatus: currentSurplusConfirmed > 0 ? "已激活超额价值分享" : "入库任务推进中",
         };
       });
   }, [logs, users, resources, effectiveMonth, startDate, endDate, monthsInRange, isLocalEmbedded, distributionLoading, distributionError, serverDistribution]);
@@ -982,32 +980,12 @@ const Distribution: React.FC<DistributionProps> = ({
 
   if (distributionData.length === 0) {
     return (
-      <div className="w-full space-y-8 animate-in fade-in duration-700 pb-6 font-sans">
-        {/* Header */}
-        <div className={`flex flex-col lg:flex-row lg:items-center justify-between gap-6 bg-white p-8 ${UI_TOKENS.RADIUS_PANEL} shadow-sm border border-slate-300`}>
-          <div>
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 bg-slate-900 rounded-2xl flex items-center justify-center text-white shadow-2xl">
-                <TrendingUp size={24} />
-              </div>
-              <div>
-                <h3 className="text-2xl font-black text-slate-900 tracking-tighter uppercase">
-                  价值分配
-                </h3>
-                <p className="text-slate-400 text-[10px] font-bold uppercase tracking-[0.2em] mt-1">
-                  增量价值激励核算
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-
+      <div className="w-full space-y-6 animate-in fade-in duration-700 pb-6 font-sans">
         <div className={`bg-white ${UI_TOKENS.RADIUS_PANEL} border border-slate-300 shadow-sm overflow-hidden`}>
           <div className="p-6 md:p-8 border-b border-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <h4 className="text-xs font-black text-slate-900 uppercase tracking-widest flex items-center">
-              <Calculator size={16} className="mr-3 text-blue-600" />
-              专家价值核算矩阵
-            </h4>
+            <span className="text-xs font-semibold text-slate-600">
+              当前周期暂无分配数据
+            </span>
             <div className="flex flex-wrap items-center gap-3">
               <BusinessDateFilter 
                 month={startDate || endDate ? '' : filterMonth}
@@ -1061,32 +1039,15 @@ const Distribution: React.FC<DistributionProps> = ({
   }
 
   return (
-    <div className="w-full space-y-8 animate-in fade-in duration-700 pb-6 font-sans">
-      {/* Header */}
-      <div className={`flex flex-col lg:flex-row lg:items-center justify-between gap-6 bg-white p-8 ${UI_TOKENS.RADIUS_PANEL} shadow-sm border border-slate-300`}>
-        <div>
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 bg-slate-900 rounded-2xl flex items-center justify-center text-white shadow-2xl">
-              <TrendingUp size={24} />
-            </div>
-            <div>
-              <h3 className="text-2xl font-black text-slate-900 tracking-tighter uppercase">
-                价值分配
-              </h3>
-              <p className="text-slate-400 text-[10px] font-bold uppercase tracking-[0.2em] mt-1">
-                增量价值激励核算
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* Tab Switcher */}
-        <div className="flex items-center bg-slate-100 p-1.5 rounded-2xl border border-slate-200">
+    <div className="w-full space-y-6 animate-in fade-in duration-700 pb-6 font-sans">
+      {/* Tab Switcher Toolbar */}
+      <div className={`flex items-center justify-between gap-4 bg-white p-3 md:p-4 ${UI_TOKENS.RADIUS_PANEL} shadow-xs border border-slate-200`}>
+        <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
           <button
             onClick={() => setActiveTab('matrix')}
-            className={`px-5 py-2.5 rounded-xl text-xs font-black tracking-tight transition-all cursor-pointer ${
+            className={`px-4 py-2 rounded-lg text-xs font-bold tracking-tight transition-all cursor-pointer ${
               activeTab === 'matrix'
-                ? 'bg-slate-900 text-white shadow-md'
+                ? 'bg-slate-900 text-white shadow-xs'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
             }`}
           >
@@ -1094,9 +1055,9 @@ const Distribution: React.FC<DistributionProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('sealed')}
-            className={`px-5 py-2.5 rounded-xl text-xs font-black tracking-tight transition-all cursor-pointer flex items-center gap-1.5 ${
+            className={`px-4 py-2 rounded-lg text-xs font-bold tracking-tight transition-all cursor-pointer flex items-center gap-1.5 ${
               activeTab === 'sealed'
-                ? 'bg-indigo-600 text-white shadow-md'
+                ? 'bg-indigo-600 text-white shadow-xs'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
             }`}
           >
@@ -1106,6 +1067,9 @@ const Distribution: React.FC<DistributionProps> = ({
             </span>
           </button>
         </div>
+        <span className="text-xs font-medium text-slate-500 hidden sm:inline">
+          共 {filteredDistributionData.length} 位专家参与分配
+        </span>
       </div>
 
       {activeTab === 'sealed' ? (
@@ -1115,14 +1079,10 @@ const Distribution: React.FC<DistributionProps> = ({
 
 
       <div className={`bg-white ${UI_TOKENS.RADIUS_PANEL} border border-slate-300 shadow-sm overflow-hidden`}>
-        <div className="p-6 md:p-8 border-b border-slate-50 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="p-4 md:p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <h4 className="text-xs font-black text-slate-900 uppercase tracking-widest flex items-center">
-              <Calculator size={16} className="mr-3 text-blue-600" />
-              专家价值核算矩阵
-            </h4>
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest hidden sm:inline">
-              共 {filteredDistributionData.length} 位专家参与分配
+            <span className="text-xs font-semibold text-slate-700">
+              核算明细（{filteredDistributionData.length} 人）
             </span>
             {distributionLoading && (
               <span className="inline-flex items-center gap-1.5 text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded font-mono">
@@ -1373,7 +1333,7 @@ const Distribution: React.FC<DistributionProps> = ({
                             </span>
                             {(data.centerLevelBonus ?? data.unitRedundancy ?? 0) > 0 && (
                               <span className="text-[9px] text-indigo-600 font-mono font-medium mt-0.5">
-                                经营单元本级: ¥{fmtAmount(data.centerLevelBonus ?? data.unitRedundancy ?? 0)}
+                                经营单元本级: {fmtAmount(data.centerLevelBonus ?? data.unitRedundancy ?? 0)}
                               </span>
                             )}
                           </div>
@@ -1568,7 +1528,7 @@ const Distribution: React.FC<DistributionProps> = ({
                                       <span className="w-5 h-5 rounded-full bg-slate-200 text-slate-700 font-mono font-bold text-[10px] flex items-center justify-center">3</span>
                                       <span className="font-bold text-slate-800">成本包</span>
                                       <span className="text-[10px] text-slate-400">
-                                        {maskText(`（刚性工资包${monthsInRange.length > 1 ? `(${monthsInRange.length}个月累计)` : ''} ¥${formatAmount(data.salaryPackage)} + 消耗 ¥${formatAmount(costOther)} − FXDC ¥${formatAmount(nonEffectiveDeduction)}，强制取负展示）`)}
+                                        {maskText(`（刚性工资包${monthsInRange.length > 1 ? `(${monthsInRange.length}个月累计)` : ''} ${formatAmount(data.salaryPackage)} + 消耗 ${formatAmount(costOther)} − FXDC ${formatAmount(nonEffectiveDeduction)}，强制取负展示）`)}
                                       </span>
                                     </div>
                                     <span className="font-mono font-bold text-rose-600 text-xs">
@@ -1987,19 +1947,16 @@ const Distribution: React.FC<DistributionProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-slate-600 font-bold mb-1">关联矿山/资源 (可选)</label>
-                  <select
+                  <label className="block text-slate-600 font-bold mb-1">关联项目/资源 (可选)</label>
+                  <MiningIdSelect
+                    resources={resources}
                     value={bonusForm.miningId}
-                    onChange={(e) => setBonusForm({ ...bonusForm, miningId: e.target.value })}
-                    className="w-full p-2 border border-slate-200 rounded-lg text-xs bg-white"
-                  >
-                    <option value="">不指定矿山</option>
-                    {resources.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.id} ({Array.isArray(r.types) ? r.types.join(' / ') : "资源矿山"})
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setBonusForm({ ...bonusForm, miningId: val })}
+                    allowClear
+                    clearOptionLabel="不指定项目"
+                    placeholder="不指定项目"
+                    emptyPlaceholder="暂无项目"
+                  />
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">

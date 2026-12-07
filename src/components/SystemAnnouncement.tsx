@@ -246,9 +246,9 @@ export const SystemAnnouncement: React.FC<SystemAnnouncementProps> = ({ currentU
       {/* Header Top Right Button */}
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className={`relative flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all ${
+        className={`relative flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
           isOpen
-            ? 'bg-blue-600 text-white shadow-md'
+            ? 'bg-blue-600 text-white shadow-xs'
             : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
         }`}
         title="点击查看站内信息"

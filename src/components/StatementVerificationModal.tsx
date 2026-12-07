@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Upload, CheckCircle2, AlertTriangle, AlertCircle, FileText, X, Sparkles, Download } from 'lucide-react';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
 import { verifyBankStatement, confirmStatementConflicts, BankStatementVerificationResult } from '../api/audit';
+import { buildIdempotencyKey } from '../api/client';
 
 export interface StatementVerificationModalProps {
   isOpen: boolean;
@@ -21,6 +22,7 @@ export const StatementVerificationModal: React.FC<StatementVerificationModalProp
   const [result, setResult] = useState<BankStatementVerificationResult | null>(null);
   const [selectedCandidates, setSelectedCandidates] = useState<Record<string, string>>({});
   const [isConfirming, setIsConfirming] = useState(false);
+  const confirmAttemptNonceRef = useRef<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -55,7 +57,8 @@ export const StatementVerificationModal: React.FC<StatementVerificationModalProp
       toast.success('已生成并自动下载：流水校验标准模板.xlsx');
     } catch (err) {
       console.error('Download template error:', err);
-      window.open('/api/finance/download-template', '_blank');
+      // 服务端模板下载预留审计域路由 /api/audit/statement-template（暂无后端路由时不发假请求，维持本地生成 + toast）
+      toast.error('标准模板生成失败，请重试或联系管理员');
     }
   };
 
@@ -180,8 +183,24 @@ export const StatementVerificationModal: React.FC<StatementVerificationModalProp
     setIsConfirming(true);
     const toastId = toast.loading('正在提交批量确权更新…');
 
+    if (!confirmAttemptNonceRef.current) {
+      confirmAttemptNonceRef.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const targetFingerprint = confirmations
+      .map(c => c.logId)
+      .sort()
+      .join('-')
+      .slice(0, 48);
+    const idempotencyKey = buildIdempotencyKey(
+      'confirm-conflicts',
+      targetFingerprint || 'batch',
+      `count-${confirmations.length}`,
+      confirmAttemptNonceRef.current,
+    );
+
     try {
-      await confirmStatementConflicts(confirmations);
+      await confirmStatementConflicts(confirmations, { idempotencyKey });
+      confirmAttemptNonceRef.current = null;
       
       if (onSuccessRefresh) {
         await onSuccessRefresh();
@@ -449,7 +468,7 @@ export const StatementVerificationModal: React.FC<StatementVerificationModalProp
                                       </div>
                                       <div className="text-[10px] text-slate-500 flex items-center gap-2 mt-0.5">
                                         <span>分类: <span className="font-bold">{candidate.costCategory ? `${candidate.costCategory}类动态消耗` : candidate.type}</span></span>
-                                        <span>矿山: <span className="font-mono font-bold text-slate-700">{candidate.miningId || '公摊无项目'}</span></span>
+                                        <span>项目: <span className="font-mono font-bold text-slate-700">{candidate.miningId || '公摊无项目'}</span></span>
                                         <span>采集主体: <span className="font-bold">{candidate.recordedCollectorId || candidate.rankId}</span></span>
                                       </div>
                                     </div>

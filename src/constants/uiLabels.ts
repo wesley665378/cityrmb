@@ -14,7 +14,7 @@ export const UI_LABELS = {
   APPROVED: '入库',
   REJECTED: '已驳回',
   UNCONFIRMED: '未确权',
-  MINED: '矿山入库',
+  MINED: '项目入库',
   REFINING_TYPE: '提炼类型',
 
   BTN_CONFIRM: '确认',
@@ -22,5 +22,5 @@ export const UI_LABELS = {
 
   EMPTY_DEFAULT: '暂无数据',
   EMPTY_MEMBERS: '暂无成员数据',
-  EMPTY_MINING: '暂无矿山资源',
+  EMPTY_MINING: '暂无项目资源',
 } as const;

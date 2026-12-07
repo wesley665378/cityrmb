@@ -6,7 +6,8 @@ import {
   ValueCreationLog,
   Role,
 } from '../../types';
-import { calculateHistoricalNetValue, getUserSalaryByMonth } from './business';
+import { getUserSalaryByMonth } from './business';
+import { resolveLogPackageNet } from './reconcileMiningFromLogs';
 import { resolveLogBusinessMonth, isLogInFilter } from './dateUtils';
 import { isNonEffectiveHoursEffective, isSalaryActiveForMonth } from './employmentStatus';
 import { getNonEffectiveHoursDeduction } from './nonEffectiveHours';
@@ -209,6 +210,33 @@ export function aggregateUserMonthMetrics(
     return resolveLogBusinessMonth(l) === month;
   };
 
+  const isConfirmedOnly = (status: any) => {
+    const normalized = String(status ?? '').trim();
+    const lower = normalized.toLowerCase();
+    return status === AuditStatus.Confirmed || normalized === '已确权' || lower === 'confirmed';
+  };
+  const isLinkedPendingValue = (l: ValueCreationLog) => {
+    const statusStr = String(l.status ?? '').trim().toLowerCase();
+    const isPending = l.status === AuditStatus.Pending || statusStr === '待确权' || statusStr === 'pending';
+    const isLinkage = l.confirmationType === '联动确权' || (l.confirmationType as any) === '联动' || (l as any).isLinkage === true;
+    return isPending && isLinkage;
+  };
+  const isExcludedFromPackage = (l: ValueCreationLog) => {
+    if (isDynamicCostLog(l)) return true;
+    const confType = String((l as any).confirmationType ?? '').trim();
+    const logType = String((l as any).type ?? '').trim();
+    return (
+      confType === '系统兜底确权' ||
+      confType === '统筹补足' ||
+      logType === '统筹补足' ||
+      logType === '系统兜底' ||
+      l.miningId === 'RESERVOIR'
+    );
+  };
+  const allowsPendingInFilter = statusFilter.some(
+    s => s === AuditStatus.Pending || String(s) === '待确权' || String(s).toLowerCase() === 'pending',
+  );
+
   const userLogs = logs.filter(
     (l) =>
       isMatchCollector(l, user) &&
@@ -217,11 +245,14 @@ export function aggregateUserMonthMetrics(
   );
 
   userLogs.forEach((l) => {
-    if (isCreationCategoryLog(l)) {
-      if (l.category === RefineCategory.Revenue || (l.category as string) === '收款') {
-        revenuePackage += calculateHistoricalNetValue(l, resources, users);
-      } else if (l.category === RefineCategory.Value || (l.category as string) === '产值') {
-        productionPackage += calculateHistoricalNetValue(l, resources, users);
+    if (isCreationCategoryLog(l) && !isExcludedFromPackage(l)) {
+      if ((l.category === RefineCategory.Revenue || (l.category as string) === '收款') && isConfirmedOnly(l.status)) {
+        revenuePackage += resolveLogPackageNet(l);
+      } else if (
+        (l.category === RefineCategory.Value || (l.category as string) === '产值') &&
+        (isConfirmedOnly(l.status) || (allowsPendingInFilter && isLinkedPendingValue(l)))
+      ) {
+        productionPackage += resolveLogPackageNet(l);
       }
     }
 

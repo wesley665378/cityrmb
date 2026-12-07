@@ -10,16 +10,23 @@ import {
   Role,
   SystemConfig,
 } from '../../types';
-import { buildValueEfficiencySnapshots } from '../utils/valueEfficiencySnapshots';
-import { buildJzfpSnapshot } from '../utils/jzfpSnapshot';
 import { pickUserForWorkspaceSync } from '../utils/userSyncPayload';
 import { isSystemAdmin, isCollectorsWriter } from '../utils/accessControl';
-import { filterLogsForDtcbSync } from '../utils/dtcbLogs';
 import { filterLogsForJzczSync } from '../utils/jzczLogs';
+
+const FORBIDDEN_EMPTY_SYNC_KEYS = [
+  'dtcb',
+  'settlementPayouts',
+  'fhctz',
+  'fhctzRecords',
+  'jzfp',
+  'zhjzpj',
+] as const;
 
 export interface BuildSyncPayloadInput {
   managedUsers?: User[];
   logs?: ValueCreationLog[];
+  /** @deprecated 工作区同步禁止携带 dtcb，即使传入也会被忽略 */
   dtcbLogs?: ValueCreationLog[];
   transactions?: InternalTransaction[];
   miningResources?: MiningResource[];
@@ -35,12 +42,10 @@ export function buildSyncPayload(input: BuildSyncPayloadInput) {
   return {
     users: input.managedUsers,
     logs: input.logs,
-    dtcb: input.dtcbLogs,
     transactions: input.transactions,
     miningResources: input.miningResources,
     circuitBreakers: input.circuitBreakers,
     systemLogs: input.systemLogs,
-    fhctzRecords: input.fhctzRecords,
     settlementPayouts: input.settlementPayouts,
     valueEfficiencySnapshots: input.valueEfficiencySnapshots,
     systemConfig: input.systemConfig,
@@ -107,7 +112,9 @@ export function buildAppSyncPayload(input: BuildAppSyncPayloadInput): Record<str
   const nextSamples = overrides?.meetingSamples ?? input.meetingSamples;
   const nextAcc = overrides?.acceptanceRecords ?? input.acceptanceRecords;
 
-  const dtcbLogs = nextLogs ? filterLogsForDtcbSync(nextLogs) : undefined;
+  // 工作区同步严禁携带 dtcb（含已确权/入库单及仅剩待确权的半包）：
+  // 管理员链路对非空 dtcb 走 replaceAllDtcb 全表替换，带已确权会 400、带半包会误删已确权单；
+  // 新消耗单统一走 POST /api/dtcb，已确权/撤销统一走 PUT /api/audit 与 POST /api/audit/revoke-consume。
   const jzczLogs = nextLogs ? filterLogsForJzczSync(nextLogs) : undefined;
   // 快照延迟或移除：自动 sync 不附带 valueEfficiencySnapshots / jzfp，大幅缩减 payload 与前端计算开销
   const snapshots = undefined;
@@ -121,13 +128,13 @@ export function buildAppSyncPayload(input: BuildAppSyncPayloadInput): Record<str
     ...buildSyncPayload({
       managedUsers: sanitizedUsers as User[],
       logs: jzczLogs,
-      dtcbLogs: dtcbLogs,
+      dtcbLogs: undefined,
       transactions: nextTxs,
       miningResources: nextRes,
       circuitBreakers: nextCBs,
       systemLogs: overrides ? undefined : input.systemLogs,
-      fhctzRecords: overrides ? undefined : [],
-      settlementPayouts: overrides ? undefined : [],
+      fhctzRecords: undefined,
+      settlementPayouts: undefined,
       valueEfficiencySnapshots: snapshots,
       systemConfig: nextConfig,
     }),
@@ -142,6 +149,9 @@ export function buildAppSyncPayload(input: BuildAppSyncPayloadInput): Record<str
     jydyUnits: overrides?.jydyUnits,
   };
 
+  // 强制省略 dtcb 字段，避免 workspace/sync 触发 replaceAllDtcb 门禁 400 或误清空已确权消耗单
+  delete payload.dtcb;
+
   // 关键修复：非 Admin/CollectorsWriter 用户或未主动提交 overrides.users 时，强制省略 users 字段
   if (isCollectorsWriterUser) {
     if (!overrides?.users) {
@@ -153,7 +163,7 @@ export function buildAppSyncPayload(input: BuildAppSyncPayloadInput): Record<str
     }
   }
 
-  // 清除 undefined 字段和空数组
+  // 清除 undefined 字段和空数组，防止空数组清表
   Object.keys(payload).forEach(key => {
     if (payload[key] === undefined) {
       delete payload[key];
@@ -161,6 +171,13 @@ export function buildAppSyncPayload(input: BuildAppSyncPayloadInput): Record<str
       delete payload[key];
     }
   });
+
+  // 兜底校验：禁止向服务端发送可能触发清表的空数组键
+  for (const key of FORBIDDEN_EMPTY_SYNC_KEYS) {
+    if (payload[key] === undefined || (Array.isArray(payload[key]) && payload[key].length === 0)) {
+      delete payload[key];
+    }
+  }
 
   return payload;
 }

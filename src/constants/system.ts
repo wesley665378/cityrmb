@@ -38,7 +38,7 @@ export const RANK_DICTIONARY = [
 
 export const MENU_ITEMS = [
   { id: 'kanban', label: '经营看板', icon: '📊' },
-  { id: 'resources', label: '矿山资源', icon: '🗺️' },
+  { id: 'resources', label: '项目资源', icon: '🗺️' },
   { id: 'creation', label: '价值创造', icon: '💎' },
   { id: 'consumption', label: '动态消耗', icon: '📉' },
   { id: 'audit', label: '价值确权', icon: '🛡️' },

@@ -6,6 +6,7 @@ import { createServer as createViteServer } from "vite";
 import mysql from "mysql2/promise";
 import dotenv from "dotenv";
 import * as XLSX from "xlsx";
+import { createRevokeConsumeHandler } from "./src/server/controllers/financeRevokeController";
 
 console.log("Server module loading...");
 
@@ -131,6 +132,7 @@ let MOCK_ACCEPTANCE_DB: any[] = [];
 let MOCK_JZFP_DB: any[] = [];
 let MOCK_RDQ_DB: any[] = [];
 let MOCK_MEETING_SAMPLES_DB: any[] = [];
+let MOCK_XTCZRZ_DB: any[] = [];
 let MOCK_JYDY_UNITS_DB: any[] = [
   { id: 'RC', name: 'RC', category: '前台', status: 'active' },
   { id: '经营单元-001', name: '经营单元-001', category: '前台', status: 'active' }
@@ -1361,6 +1363,41 @@ function validateLogQuotasServer(
     }
   });
 
+  // 2a-0. POST Revoke Confirmed Consumption Endpoint (与确权接口解耦，独立事务安全冲销与 XTCZRZ 审计留痕)
+  app.post(
+    "/api/finance/revoke-consume",
+    createRevokeConsumeHandler({
+      getPool,
+      mockStore: {
+        logs: MOCK_LOGS_DB,
+        users: MOCK_USERS_DB,
+        resources: MOCK_RESOURCES_DB,
+        jzfp: MOCK_JZFP_DB,
+        snapshots: MOCK_SNAPSHOTS_DB,
+        xtczrz: MOCK_XTCZRZ_DB,
+      },
+      getResourceWithSnapshot,
+      recalibrateMiningLogsServer,
+      resolveUserByToken: async (token: string) => {
+        const db = await getPool();
+        if (db) {
+          try {
+            const [rows]: any = await db.execute(
+              "SELECT id, userId, name, role, userStatus FROM users WHERE id = ? OR userId = ?",
+              [token, token]
+            );
+            if (rows && rows.length > 0) {
+              return rows[0];
+            }
+          } catch (dbErr) {
+            console.warn("DB user lookup in /api/finance/revoke-consume failed:", (dbErr as any).message);
+          }
+        }
+        return MOCK_USERS_DB.find((u) => u.id === token || u.userId === token) || null;
+      },
+    })
+  );
+
   // 2a-1. GET Download Template Endpoint (下载标准模板)
   app.get("/api/finance/download-template", (req, res) => {
     try {
@@ -2179,6 +2216,25 @@ function validateLogQuotasServer(
           checksum TEXT,
           kpis JSON,
           timestamp BIGINT NOT NULL
+        )
+      `);
+
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS XTCZRZ (
+          id VARCHAR(128) PRIMARY KEY,
+          operator_id VARCHAR(128) NOT NULL,
+          operator_name VARCHAR(128) NOT NULL,
+          target_bill_id VARCHAR(128) NOT NULL,
+          action VARCHAR(64) NOT NULL,
+          revoke_reason TEXT NOT NULL,
+          before_status VARCHAR(64),
+          after_status VARCHAR(64),
+          amount DOUBLE DEFAULT 0,
+          mining_id VARCHAR(128),
+          collector_id VARCHAR(128),
+          created_at BIGINT NOT NULL,
+          INDEX idx_xtczrz_bill (target_bill_id),
+          INDEX idx_xtczrz_created (created_at)
         )
       `);
       

@@ -130,14 +130,14 @@ export function deriveProjectStatus(resource?: MiningResource | null): { status:
 
   const lifecycle = (resource.lifecycleStatus || '').toLowerCase();
   
-  if (lifecycle === 'archived' || isMineralArchived(resource)) {
+  if (lifecycle === 'archived' || isMineralArchived(resource) || resource.projectStatus === ProjectStatus.Archived) {
     return { status: ProjectStatus.Archived };
   }
 
   const reachedMs = toReachedMs(resource);
   const isCapped = isMineralCapReached(resource) && reachedMs > 0;
 
-  if (isCapped) {
+  if (isCapped || resource.projectStatus === ProjectStatus.Capping) {
     return { 
        status: ProjectStatus.Capping, 
        remainingDays: getSettlingDaysLeft(resource) 

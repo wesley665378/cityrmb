@@ -4,10 +4,12 @@ import { User, ValueCreationLog, InternalTransaction, MiningResource, AuditStatu
 import { canExportExcel, getExportButtonTitle, EXPORT_DISABLED_TOOLTIP } from '../src/utils/accessControl';
 import { Card, Badge } from '../src/components/UI';
 import { getLocalMonthString, getLocalDateString, resolveLogBusinessMonth, resolveLogBusinessDate, formatSubmissionDate, formatSubmissionTime, isDateInRange, isLogInFilter } from '../src/utils/dateUtils';
-import { calculateHistoricalNetValue, getUserSalaryByMonth } from '../src/utils/business';
+import { getUserSalaryByMonth } from '../src/utils/business';
+import { resolveLogPackageNet, sumConfirmedRevenuePackage, sumValueConversionPackage } from '../src/utils/reconcileMiningFromLogs';
 import { aggregateUserMonthMetrics, calculateBonusAllocation } from '../src/utils/bonusAllocation';
 import { computeCfoKuanMetrics } from '../src/utils/distributionCfoMath';
 import { fetchDistributionData } from '../src/api/distribution';
+import { fetchEvaluationData } from '../src/api/evaluation';
 import { useCostPrivacy } from '../src/hooks/useCostPrivacy';
 import { CostPrivacyToggle } from '../src/components/CostPrivacyToggle';
 import { formatAmount } from '../src/utils/formatters';
@@ -56,12 +58,12 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
     return logs.filter(l => l.recordedCollectorId === currentUser.id);
   }, [logs, currentUser.id]);
 
-  // 价值创造表合并流水
+  // 价值创造表合并流水（仅读取库存 netValue，禁止前端重算或拿 amount 冒充）
   const myUnifiedLogs = useMemo(() => {
     return myLogs.map(l => {
       const bMonth = resolveLogBusinessMonth(l);
       const bDate = resolveLogBusinessDate(l);
-      const netVal = calculateHistoricalNetValue(l, resources, users);
+      const netVal = resolveLogPackageNet(l);
       const costCat = resolveDynamicCostCategory(l);
       return {
         ...l,
@@ -71,7 +73,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
         resolvedCostCategory: costCat
       };
     }).sort((a, b) => b.resolvedDate.localeCompare(a.resolvedDate) || b.timestamp - a.timestamp);
-  }, [myLogs, resources, users]);
+  }, [myLogs]);
 
   // 按维度模式过滤的当前活跃日志
   const activeLogs = useMemo(() => {
@@ -100,21 +102,6 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
     return { totals, totalCost };
   }, [activeLogs]);
 
-  // 包汇总计算（按净值口径）
-  const collectionPackage = useMemo(() => {
-    return activeLogs
-      .filter(l => l.category === RefineCategory.Revenue && (l.status === AuditStatus.Confirmed || l.status === AuditStatus.Approved))
-      .reduce((sum, l) => sum + l.calculatedNetValue, 0);
-  }, [activeLogs]);
-
-  const productionPackage = useMemo(() => {
-    return activeLogs
-      .filter(l => l.category === RefineCategory.Value && (l.status === AuditStatus.Confirmed || l.status === AuditStatus.Approved))
-      .reduce((sum, l) => sum + l.calculatedNetValue, 0);
-  }, [activeLogs]);
-
-  const combinedPackage = collectionPackage + productionPackage;
-
   // ===== 结余与分配始终按月计算 =====
   const effectiveMonth = useMemo(() => {
     if (selectedMonth) return selectedMonth;
@@ -122,17 +109,25 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
     return getLocalMonthString();
   }, [selectedMonth, startDate]);
 
-  // 当月有效月份 (effectiveMonth) 的包汇总计算（用于 CFO 当月结余、额度与历史欠产计算，禁止跨年/多月污染当月主卡片）
+  const isSingleMonthView = !startDate && !endDate;
+
+  // 按附录 I 累加库存 netValue（收款仅已确权、不含入库；产值含已确权与待确权联动；排除动态消耗/统筹补足/系统兜底）
+  const activeLogsCollectionPackage = useMemo(() => {
+    return sumConfirmedRevenuePackage(activeLogs);
+  }, [activeLogs]);
+
+  const activeLogsProductionPackage = useMemo(() => {
+    return sumValueConversionPackage(activeLogs);
+  }, [activeLogs]);
+
   const effectiveMonthCollectionPackage = useMemo(() => {
-    return myUnifiedLogs
-      .filter(l => l.resolvedMonth === effectiveMonth && l.category === RefineCategory.Revenue && (l.status === AuditStatus.Confirmed || l.status === AuditStatus.Approved))
-      .reduce((sum, l) => sum + l.calculatedNetValue, 0);
+    const monthLogs = myUnifiedLogs.filter(l => l.resolvedMonth === effectiveMonth);
+    return sumConfirmedRevenuePackage(monthLogs);
   }, [myUnifiedLogs, effectiveMonth]);
 
   const effectiveMonthProductionPackage = useMemo(() => {
-    return myUnifiedLogs
-      .filter(l => l.resolvedMonth === effectiveMonth && l.category === RefineCategory.Value && (l.status === AuditStatus.Confirmed || l.status === AuditStatus.Approved))
-      .reduce((sum, l) => sum + l.calculatedNetValue, 0);
+    const monthLogs = myUnifiedLogs.filter(l => l.resolvedMonth === effectiveMonth);
+    return sumValueConversionPackage(monthLogs);
   }, [myUnifiedLogs, effectiveMonth]);
 
   // 经营月度看板指标（始终按 effectiveMonth）
@@ -140,9 +135,119 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
     return aggregateUserMonthMetrics(logs, currentUser, effectiveMonth, resources, users, [AuditStatus.Confirmed, AuditStatus.Approved]);
   }, [logs, currentUser, effectiveMonth, resources, users]);
 
-  // ===== 前端 CFO 结余、额度与历史欠产按正确口径强覆写 =====
-  // 必须调用 computeCfoKuanMetrics 强覆写：本地 auth 与远程模式统一走 CFO 强覆写，禁止盲信 API 错误 currentSurplus
-  const cfoMetrics = useMemo(() => {
+  // ===== 分配 & 评价 API 请求（服务端账本 SSOT：单月包/成本/结余/额度/历史欠产以 GET /api/distribution 与 GET /api/evaluation 为准） =====
+  const [serverDistributionItem, setServerDistributionItem] = useState<any | null>(null);
+  const [serverEvaluationItem, setServerEvaluationItem] = useState<any | null>(null);
+  const [loadingDistribution, setLoadingDistribution] = useState(false);
+  const [errorDistribution, setErrorDistribution] = useState<string | null>(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    if (import.meta.env.VITE_USE_LOCAL_AUTH !== 'true') {
+      setLoadingDistribution(true);
+      setErrorDistribution(null);
+      Promise.allSettled([
+        fetchDistributionData(effectiveMonth),
+        fetchEvaluationData({ month: effectiveMonth }),
+      ])
+        .then(([distResult, evalResult]) => {
+          if (!isMounted) return;
+          const matchSelf = (row: any) =>
+            row &&
+            (row.userId === currentUser.id ||
+              row.id === currentUser.id ||
+              (currentUser.userId && (row.userId === currentUser.userId || row.id === currentUser.userId)));
+
+          let distOk = false;
+          if (distResult.status === 'fulfilled' && distResult.value) {
+            const distList = Array.isArray(distResult.value.distribution)
+              ? distResult.value.distribution
+              : Array.isArray((distResult.value as any).experts)
+              ? (distResult.value as any).experts
+              : null;
+            if (distList) {
+              setServerDistributionItem(distList.find(matchSelf) || null);
+              distOk = true;
+            }
+          }
+
+          if (evalResult.status === 'fulfilled' && evalResult.value) {
+            const evalVal: any = evalResult.value;
+            const evalList = Array.isArray(evalVal)
+              ? evalVal
+              : Array.isArray(evalVal.experts)
+              ? evalVal.experts
+              : Array.isArray(evalVal.data)
+              ? evalVal.data
+              : [];
+            setServerEvaluationItem(evalList.find(matchSelf) || null);
+          } else {
+            setServerEvaluationItem(null);
+          }
+
+          if (!distOk) {
+            setServerDistributionItem(null);
+            setErrorDistribution("加载失败");
+          }
+        })
+        .finally(() => {
+          if (isMounted) setLoadingDistribution(false);
+        });
+    } else {
+      setServerDistributionItem(null);
+      setServerEvaluationItem(null);
+      setLoadingDistribution(false);
+      setErrorDistribution(null);
+    }
+    return () => { isMounted = false; };
+  }, [effectiveMonth, currentUser.id, currentUser.userId]);
+
+  const isLocalOfflineMode = import.meta.env.VITE_USE_LOCAL_AUTH === 'true';
+  const isEstimateFallback = isLocalOfflineMode || Boolean(errorDistribution);
+
+  // 单月收款包/产兑包/收产包：优先读取 GET /api/distribution 与 GET /api/evaluation 服务端结果；自定义区间或无服务端行时按附录 I 累加库存 netValue
+  const userCat = currentUser.category || '';
+  const isUserRevExpert = userCat.includes('款专');
+  const isUserProdExpert = userCat.includes('产专') || userCat === '经管员高产专';
+
+  const collectionPackage = useMemo(() => {
+    if (isSingleMonthView && !errorDistribution) {
+      const distRev = serverDistributionItem?.confirmedGoldConfirmed;
+      if (typeof distRev === 'number' && Number.isFinite(distRev)) return Math.round(distRev);
+      if (isUserRevExpert) {
+        const base =
+          serverDistributionItem?.baseValueConfirmed ??
+          serverDistributionItem?.confirmed?.baseValue ??
+          serverEvaluationItem?.monthlyIncomeLower ??
+          serverEvaluationItem?.monthlyIncome;
+        if (typeof base === 'number' && Number.isFinite(base)) return Math.round(base);
+      }
+    }
+    return activeLogsCollectionPackage;
+  }, [isSingleMonthView, errorDistribution, serverDistributionItem, serverEvaluationItem, isUserRevExpert, activeLogsCollectionPackage]);
+
+  const productionPackage = useMemo(() => {
+    if (isSingleMonthView && !errorDistribution) {
+      const distVal = serverDistributionItem?.confirmedValueConfirmed;
+      if (typeof distVal === 'number' && Number.isFinite(distVal)) return Math.round(distVal);
+      if (isUserProdExpert) {
+        const base =
+          serverDistributionItem?.baseValueConfirmed ??
+          serverDistributionItem?.confirmed?.baseValue ??
+          serverEvaluationItem?.confirmedValueConfirmed ??
+          serverEvaluationItem?.monthlyIncomeLower ??
+          serverEvaluationItem?.monthlyIncome;
+        if (typeof base === 'number' && Number.isFinite(base)) return Math.round(base);
+      }
+    }
+    return activeLogsProductionPackage;
+  }, [isSingleMonthView, errorDistribution, serverDistributionItem, serverEvaluationItem, isUserProdExpert, activeLogsProductionPackage]);
+
+  const combinedPackage = collectionPackage + productionPackage;
+
+  // 本地公式估算（仅接口失败或离线模式下作为「估算」备用，严禁覆盖服务端主数字，严禁写回）
+  const localCfoEstimate = useMemo(() => {
+    if (!isEstimateFallback) return null;
     return computeCfoKuanMetrics({
       currentUser,
       effectiveMonth,
@@ -152,54 +257,47 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
       resources,
       users,
     });
-  }, [currentUser, effectiveMonth, effectiveMonthCollectionPackage, effectiveMonthProductionPackage, logs, resources, users]);
+  }, [isEstimateFallback, currentUser, effectiveMonth, effectiveMonthCollectionPackage, effectiveMonthProductionPackage, logs, resources, users]);
 
-  // 当月结余 rawSurplus (可负，禁止 floor 成 0；与顶部收款包同源)
-  const currentBalance = cfoMetrics.rawSurplus;
-
-  // 奖金额度（分配额度）allocQuota = max(0, rawSurplus + historyDebtSigned)
-  const bonusQuota = cfoMetrics.allocQuota;
-
-  // 历史欠产 historyDebtSigned (当年 1~M-1 滚动，2026-01 为 0，负数展示)
-  const historicalDebt = cfoMetrics.historyDebtSigned;
-
-  // ===== 分配 API 请求（保留用于对照或承兑类字段，但结余/额度/历史欠产以本地 CFO 强覆写为准） =====
-  const [serverDistributionItem, setServerDistributionItem] = useState<any | null>(null);
-  const [loadingDistribution, setLoadingDistribution] = useState(false);
-  const [errorDistribution, setErrorDistribution] = useState<string | null>(null);
-
-  useEffect(() => {
-    let isMounted = true;
-    if (import.meta.env.VITE_USE_LOCAL_AUTH !== 'true') {
-      setLoadingDistribution(true);
-      setErrorDistribution(null);
-      fetchDistributionData(effectiveMonth)
-        .then(res => {
-          if (isMounted) {
-            if (res && Array.isArray(res.distribution)) {
-              const item = res.distribution.find((d: any) => d.userId === currentUser.id);
-              setServerDistributionItem(item || null);
-            } else {
-              setErrorDistribution("数据格式错误");
-            }
-          }
-        })
-        .catch(err => {
-          console.error("MyAccount: fetchDistributionData API error:", err);
-          if (isMounted) {
-            setErrorDistribution("加载失败");
-          }
-        })
-        .finally(() => {
-          if (isMounted) setLoadingDistribution(false);
-        });
-    } else {
-      setServerDistributionItem(null);
-      setLoadingDistribution(false);
-      setErrorDistribution(null);
+  // 当月结余：以 GET /api/distribution / GET /api/evaluation 为主；仅接口失败时展示标注为「估算」的备用
+  const currentBalance: number | null = useMemo(() => {
+    if (serverDistributionItem) {
+      const val =
+        serverDistributionItem.currentSurplusConfirmed ??
+        serverDistributionItem.confirmed?.currentSurplus ??
+        serverDistributionItem.currentSurplus;
+      if (typeof val === 'number' && !Number.isNaN(val)) return Math.round(val);
     }
-    return () => { isMounted = false; };
-  }, [effectiveMonth, currentUser.id]);
+    if (serverEvaluationItem && typeof serverEvaluationItem.contribution === 'number' && !Number.isNaN(serverEvaluationItem.contribution)) {
+      return Math.round(serverEvaluationItem.contribution);
+    }
+    return isEstimateFallback && localCfoEstimate ? Math.round(localCfoEstimate.rawSurplus) : null;
+  }, [serverDistributionItem, serverEvaluationItem, isEstimateFallback, localCfoEstimate]);
+
+  // 奖金额度（分配额度）：以 GET /api/distribution 为主；仅接口失败时展示标注为「估算」的备用
+  const bonusQuota: number | null = useMemo(() => {
+    if (serverDistributionItem) {
+      const val =
+        serverDistributionItem.confirmed?.quota ??
+        serverDistributionItem.netRedundancyConfirmed ??
+        serverDistributionItem.confirmed?.netRedundancy ??
+        serverDistributionItem.netRedundancy;
+      if (typeof val === 'number' && !Number.isNaN(val)) return Math.round(val);
+    }
+    return isEstimateFallback && localCfoEstimate ? Math.round(localCfoEstimate.allocQuota) : null;
+  }, [serverDistributionItem, isEstimateFallback, localCfoEstimate]);
+
+  // 历史欠产包：以 GET /api/distribution 为主；仅接口失败时展示标注为「估算」的备用
+  const historicalDebt: number | null = useMemo(() => {
+    if (serverDistributionItem) {
+      const val =
+        serverDistributionItem.historyDebtConfirmed ??
+        serverDistributionItem.confirmed?.historyDebt ??
+        serverDistributionItem.historyDebt;
+      if (typeof val === 'number' && !Number.isNaN(val)) return Math.round(val);
+    }
+    return isEstimateFallback && localCfoEstimate ? Math.round(localCfoEstimate.historyDebtSigned) : null;
+  }, [serverDistributionItem, isEstimateFallback, localCfoEstimate]);
 
   // 明细列表过滤（按当前维度过滤后的 activeLogs 进行搜索与筛选）
   const filteredDetailLogs = useMemo(() => {
@@ -285,7 +383,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
       '类别': l.category,
       '类型/项目': l.type,
       '成本分类': l.resolvedCostCategory ? DYNAMIC_COST_CATEGORY_META[l.resolvedCostCategory].label : '-',
-      '矿山编号': l.miningId,
+      '项目编号': l.miningId,
       '净额': Math.round(l.calculatedNetValue || 0),
       '状态': l.status
     }));
@@ -301,7 +399,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
       '类别': `总收入: ${filteredSummary.income}` as any,
       '类型/项目': `总支出: ${filteredSummary.expense}` as any,
       '成本分类': '' as any,
-      '矿山编号': `收产包合计: ${filteredSummary.combinedPkg}` as any,
+      '项目编号': `收产包合计: ${filteredSummary.combinedPkg}` as any,
       '净额': filteredSummary.income - filteredSummary.expense as any,
       '状态': '' as any
     });
@@ -320,7 +418,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
       ['A类 · 款专类报销', dynamicCostFiveTiers.totals.A, '款专类报销'],
       ['B1类 · 产专类报销', dynamicCostFiveTiers.totals.B1, '产专类报销'],
       ['B2类 · 产专运维消耗', dynamicCostFiveTiers.totals.B2, '产专类项目运维消耗'],
-      ['C类 · C类对冲', dynamicCostFiveTiers.totals.C, '跨单元/指定矿山对冲消耗'],
+      ['C类 · C类对冲', dynamicCostFiveTiers.totals.C, '跨单元/指定项目对冲消耗'],
       ['D类 · 经营单元公摊', dynamicCostFiveTiers.totals.D, '经营单元公摊'],
       ['交易笔数', filteredSummary.count, '条记录'],
       ['筛选条件', `时间: ${startDate && endDate ? `${startDate}至${endDate}` : (selectedMonth || '全部')} | 类别: ${filterType} | 状态: ${filterStatus} | 方向: ${filterDirection} | 成本分类: ${filterCostCategory}`, '']
@@ -335,15 +433,13 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
 
   return (
     <div className="py-6 w-full max-w-none space-y-8">
-      {/* 顶部标题区 */}
-      <div className={`flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-6 ${UI_TOKENS.RADIUS_PANEL} border border-slate-100 shadow-sm`}>
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-black text-slate-900 tracking-tight">我的帐户</h1>
-            <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-xs font-mono font-bold">
-              {currentUser.name} | {currentUser.category || currentUser.role}
-            </Badge>
-          </div>
+      {/* 顶部帐户身份与脱敏控制条 */}
+      <div className={`flex flex-wrap items-center justify-between gap-3 bg-white px-5 py-3.5 ${UI_TOKENS.RADIUS_PANEL} border border-slate-200/80 shadow-xs`}>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-slate-500">当前帐户：</span>
+          <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-xs font-mono font-bold">
+            {currentUser.name} | {currentUser.category || currentUser.role}
+          </Badge>
         </div>
 
         {/* 月度固定成本隐私开关 */}
@@ -384,60 +480,82 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
           </div>
         </div>
 
-        {/* 当月结余 (按月) */}
+        {/* 当月结余 (按月，以服务端分配账本为准) */}
         <div className="bg-gradient-to-br from-amber-50 to-orange-50/50 p-5 rounded-3xl border border-amber-100/80 shadow-2xs flex flex-col justify-between">
           <div>
             <span className="text-[10px] font-black text-amber-600 uppercase tracking-widest block mb-1">当月结余 ({effectiveMonth})</span>
-            <h3 className={`text-2xl font-black font-mono ${!isCostVisible ? 'text-slate-900' : currentBalance >= 0 ? 'text-slate-900' : 'text-rose-600'}`}>
+            <h3 className={`text-2xl font-black font-mono ${!isCostVisible || currentBalance === null ? 'text-slate-900' : currentBalance >= 0 ? 'text-slate-900' : 'text-rose-600'}`}>
               {!isCostVisible ? (
                 '****'
+              ) : loadingDistribution ? (
+                '…'
+              ) : currentBalance === null ? (
+                '—'
               ) : (
                 `${currentBalance > 0 ? '+' : ''}${formatAmount(currentBalance)}`
               )}
             </h3>
-            <div className="text-[10px] text-slate-500 mt-1.5 flex items-center gap-1 truncate" title={cfoMetrics.formulaDescription}>
-              <span className="font-semibold text-amber-700">口径:</span>
-              <span className="truncate">{cfoMetrics.formulaDescription}</span>
+            <div className="text-[10px] text-slate-500 mt-1.5 flex items-center gap-1 truncate" title={isEstimateFallback ? '接口不可用，当前为本地估算值（非入账）' : '服务端分配账本权威口径'}>
+              <span className="font-semibold text-amber-700">来源:</span>
+              <span className="truncate">{isEstimateFallback ? '估算（接口备用）' : '服务端分配账本'}</span>
             </div>
           </div>
         </div>
 
-        {/* 奖金额度 (按月) */}
+        {/* 奖金额度 (按月，以服务端分配账本为准) */}
         <div className="bg-gradient-to-br from-sky-50 to-cyan-50/50 p-5 rounded-3xl border border-sky-100/80 shadow-2xs flex flex-col justify-between">
           <div>
             <span className="text-[10px] font-black text-sky-600 uppercase tracking-widest block mb-1">奖金额度 ({effectiveMonth})</span>
             <h3 className="text-2xl font-black text-slate-900 font-mono">
               {!isCostVisible ? (
                 '****'
+              ) : loadingDistribution ? (
+                '…'
+              ) : bonusQuota === null ? (
+                '—'
               ) : (
                 formatAmount(bonusQuota)
               )}
             </h3>
-            <div className="text-[10px] text-slate-500 mt-1.5 flex items-center gap-1 truncate" title="max(0, 结余 + 历史欠产包)">
-              <span className="font-semibold text-sky-700">口径:</span>
-              <span className="truncate">max(0, 结余 + 历史欠产包)</span>
+            <div className="text-[10px] text-slate-500 mt-1.5 flex items-center gap-1 truncate" title={isEstimateFallback ? '接口不可用，当前为本地估算值（非入账）' : '服务端分配账本权威口径'}>
+              <span className="font-semibold text-sky-700">来源:</span>
+              <span className="truncate">{isEstimateFallback ? '估算（接口备用）' : '服务端分配账本'}</span>
             </div>
           </div>
         </div>
 
-        {/* 历史欠产包 (按月) */}
+        {/* 历史欠产包 (按月，以服务端分配账本为准) */}
         <div className="bg-gradient-to-br from-rose-50 to-red-50/50 p-5 rounded-3xl border border-rose-100/80 shadow-2xs flex flex-col justify-between">
           <div>
             <span className="text-[10px] font-black text-rose-600 uppercase tracking-widest block mb-1">历史欠产包 ({effectiveMonth})</span>
-            <h3 className={`text-2xl font-black font-mono ${!isCostVisible ? 'text-slate-900' : historicalDebt < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+            <h3 className={`text-2xl font-black font-mono ${!isCostVisible || historicalDebt === null ? 'text-slate-900' : historicalDebt < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
               {!isCostVisible ? (
                 '****'
+              ) : loadingDistribution ? (
+                '…'
+              ) : historicalDebt === null ? (
+                '—'
               ) : (
                 formatAmount(historicalDebt)
               )}
             </h3>
-            <div className="text-[10px] text-slate-500 mt-1.5 flex items-center gap-1 truncate" title="当年 1~M-1 月累计欠产滚动（每年 1 月清零，不结转上年度）">
-              <span className="font-semibold text-rose-700">口径:</span>
-              <span className="truncate">当年 1~M-1 累计欠产，每年 1 月清零</span>
+            <div className="text-[10px] text-slate-500 mt-1.5 flex items-center gap-1 truncate" title={isEstimateFallback ? '接口不可用，当前为本地估算值（非入账）' : '服务端分配账本权威口径（当年 1~M-1 累计欠产滚动）'}>
+              <span className="font-semibold text-rose-700">来源:</span>
+              <span className="truncate">{isEstimateFallback ? '估算（接口备用）' : '服务端分配账本'}</span>
             </div>
           </div>
         </div>
       </div>
+
+      {/* 仅接口失败时提示当前降级为本地估算备用（禁止覆盖服务端主数字，禁止写回） */}
+      {isCostVisible && errorDistribution && localCfoEstimate && (
+        <div className="px-4 py-2 rounded-2xl bg-amber-50 border border-amber-200/80 text-[11px] text-amber-800 flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="font-bold">估算（接口暂不可用，当前展示本地备用估算，非入账且不回写）</span>
+          <span className="font-mono">估算结余：{localCfoEstimate.rawSurplus > 0 ? '+' : ''}{formatAmount(Math.round(localCfoEstimate.rawSurplus))}</span>
+          <span className="font-mono">估算额度：{formatAmount(Math.round(localCfoEstimate.allocQuota))}</span>
+          <span className="font-mono">估算欠产：{formatAmount(Math.round(localCfoEstimate.historyDebtSigned))}</span>
+        </div>
+      )}
 
       {/* 1.1 动态消耗五类支出总览 (A / B1 / B2 / C / D) */}
       <div className="space-y-3">
@@ -563,7 +681,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
 
             {/* 4. 矿山搜索 */}
             <div className="space-y-1.5 flex-1 min-w-[140px]">
-              <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider h-4 flex items-center">矿山筛选</label>
+              <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider h-4 flex items-center">项目筛选</label>
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -695,8 +813,8 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
                   <div className="w-1 h-1 bg-amber-400 rounded-full"></div>
                   期末结余 ({effectiveMonth})
                 </span>
-                <div className={`text-xl font-black font-mono ${currentBalance >= 0 ? 'text-white' : 'text-rose-400'}`}>
-                  {isCostVisible ? formatAmount(currentBalance) : '****'}
+                <div className={`text-xl font-black font-mono ${currentBalance === null || currentBalance >= 0 ? 'text-white' : 'text-rose-400'}`}>
+                  {isCostVisible ? (currentBalance === null ? '—' : formatAmount(currentBalance)) : '****'}
                 </div>
               </div>
             </div>
@@ -712,7 +830,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
                 <th className="p-4">提交日期</th>
                 <th className="p-4">类型</th>
                 <th className="p-4">成本分类</th>
-                <th className="p-4">矿山</th>
+                <th className="p-4">项目</th>
                 <th className="p-4 text-right">收产包</th>
                 <th className="p-4 text-center">状态</th>
                 <th className="p-4">单号</th>
@@ -758,7 +876,7 @@ const MyAccount: React.FC<MyAccountProps> = ({ currentUser, logs, transactions, 
                       {l.miningId}
                     </td>
                     <td className="p-4 text-right font-mono font-black text-slate-900 whitespace-nowrap">
-                      {Math.round(l.calculatedNetValue || l.amount || 0).toLocaleString()}
+                      {Math.round(l.calculatedNetValue || 0).toLocaleString()}
                     </td>
                     <td className="p-4 text-center whitespace-nowrap">
                       <span className={`inline-flex px-2.5 py-1 rounded-full text-[10px] font-bold ${

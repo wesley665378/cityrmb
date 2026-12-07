@@ -7,6 +7,36 @@
     <meta name="description" content="世和智能体运营系统，涵盖价值创造提炼、双重审计及熔断保护机制。" />
     <meta property="og:title" content="城市守护者价值循环智能体" />
     <meta property="og:description" content="世和智能体运营系统，涵盖价值创造提炼、双重审计及熔断保护机制。" />
+    <script>
+      (function () {
+        function isExtensionOrCrossFrameSecurityError(msg, filename, err) {
+          var s = String(msg || '') + ' ' + String(filename || '') + ' ' + String((err && err.stack) || '');
+          if (s.indexOf('chrome-extension://') !== -1 || s.indexOf('moz-extension://') !== -1 || s.indexOf('safari-extension://') !== -1) {
+            return true;
+          }
+          if (s.indexOf('Blocked a frame with origin') !== -1 && s.indexOf('from accessing a cross-origin frame') !== -1) {
+            return true;
+          }
+          return false;
+        }
+        window.addEventListener('error', function (event) {
+          if (isExtensionOrCrossFrameSecurityError(event.message, event.filename, event.error)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return false;
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event.reason;
+          var msg = reason && (reason.message || String(reason));
+          if (isExtensionOrCrossFrameSecurityError(msg, '', reason)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return false;
+          }
+        }, true);
+      })();
+    </script>
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');

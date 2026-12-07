@@ -193,6 +193,32 @@ export interface QuotaSnapshot {
   };
 }
 
+/** 服务端全项目联动确权权威元数据（F.1 口径，前端仅展示，严禁本地重算） */
+export interface MineralLinkageMeta {
+  confirmedRevenue?: number;
+  confirmedValue?: number;
+  revenueBasedLimit?: number;
+  capacityRemaining?: number;
+  pendingPool?: number;
+  pendingValueSum?: number;
+  actualAmountToConvert?: number;
+  skipReason?: string | null;
+  initialRevenue?: number;
+  updatedAt?: number;
+}
+
+/** POST /api/minerals/:miningId/linkage 服务端响应 */
+export interface MineralLinkageResponse {
+  miningId?: string;
+  linkedCount?: number;
+  skipReason?: string | null;
+  meta?: MineralLinkageMeta;
+  linkedLogs?: ValueCreationLog[];
+  mineral?: MiningResource | null;
+  resource?: MiningResource | null;
+  snapshot?: QuotaSnapshot | null;
+}
+
 export interface AcceptanceRecord {
   id: string;
   userId: string;
@@ -212,6 +238,7 @@ export interface AcceptanceRecord {
   operatorId?: string;
 }
 
+/** @deprecated 仅保留历史兼容，项目生命周期判定与展示请统一使用 ProjectStatus + deriveProjectStatus */
 export enum ResourceStatus {
   Exploring = '勘探中',
   StockIn = '入库'
@@ -243,7 +270,9 @@ export interface MiningResource {
   assignedToValue?: string; // 产值指派经营单元
   description?: string; // 摘要/备注说明 (选填)
   category?: '100%' | '据实'; // 类别
-  status: ResourceStatus;
+  /** @deprecated 后端已剥离 legacy status，禁止用于展示或生命周期判定，请使用 deriveProjectStatus + formatProjectStatusLabel */
+  status?: ResourceStatus;
+  projectStatus?: ProjectStatus; // 项目生命周期状态 SSOT（进行中 | 待封存 | 已结案）
   lifecycleStatus?: 'active' | 'archived' | 'settling' | string; // 生命周期状态
   version?: number;
   isPaused?: boolean;
@@ -310,6 +339,7 @@ export interface MiningResource {
   };
   incentiveOutput5: number; // 产值5%专项包
   incentiveCollection2: number; // 收款2%专项包
+  linkageMeta?: MineralLinkageMeta; // 服务端下发的最新全项目联动元数据（只读展示）
 }
 
 export interface ValueCreationLog {
@@ -340,9 +370,9 @@ export interface ValueCreationLog {
   /**
    * @formula netValue = amount - dynamicCost - (cClassCost || 0)
    * @businessRule 净产值计算
-   * @description 扣除动态消耗和C类消耗后的实际净产值
+   * @description 扣除动态消耗和C类消耗后的实际净产值；权威值由后端对冲/确权计算，前端提报可省略
    */
-  netValue: number; 
+  netValue?: number; 
   timestamp: number;
   month?: string; // 业务月份 YYYY-MM
   businessDate?: string; // 业务日期 YYYY-MM-DD

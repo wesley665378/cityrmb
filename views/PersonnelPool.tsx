@@ -1,5 +1,6 @@
 import { UI_TOKENS } from '../src/constants/uiTokens';
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { Plus, X } from 'lucide-react';
 import { User, Role, ValueCreationLog, JydyUnit } from '../types';
 import StandardModal from '../src/components/StandardModal';
 import { GUARDIAN_MODAL_TITLE } from '../src/constants/uiLabels';
@@ -40,7 +41,7 @@ interface PersonnelPoolProps {
   user: User;
   users: User[];
   onUpdateUsers: (users: User[]) => void;
-  onUpdatePassword: (userId: string, newPassword: string, oldPassword?: string) => Promise<boolean>;
+  onUpdatePassword: (userId: string, newPassword: string, oldPassword?: string, isAdminReset?: boolean) => Promise<boolean>;
   onClearTestData?: () => void;
   jydyUnits: JydyUnit[];
   onUpdateJydyUnits: (units: JydyUnit[]) => void;
@@ -89,8 +90,25 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
   const [editCenterValue, setEditCenterValue] = useState('');
   
   const [showForm, setShowForm] = useState(false);
+  const [showCreateDrawer, setShowCreateDrawer] = useState(false);
   const [showAddAccountForm, setShowAddAccountForm] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showCreateDrawer) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !modalState.isOpen) {
+        setShowCreateDrawer(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [showCreateDrawer, modalState.isOpen]);
   const [activeCategory, setActiveCategory] = useState<'全部' | '采集主体' | '管理与VP'>('全部');
   const [searchQuery, setSearchQuery] = useState('');
   const [businessMonth, setBusinessMonth] = useState<string>(getLocalMonthString());
@@ -107,6 +125,11 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
   const [resigningUser, setResigningUser] = useState<User | null>(null);
   const [resignDate, setResignDate] = useState(getLocalDateString());
   const [hedgeAmount, setHedgeAmount] = useState<number>(0);
+
+  // 人员调动流程相关状态（帐随人走：仅改 center）
+  const [transferringUser, setTransferringUser] = useState<User | null>(null);
+  const [transferTargetCenter, setTransferTargetCenter] = useState<string>('');
+  const [isTransferSubmitting, setIsTransferSubmitting] = useState<boolean>(false);
   
   const [formData, setFormData] = useState<{
     id: string;
@@ -250,6 +273,7 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
           secondaryRoles: [], 
           password: '' 
         });
+        setShowCreateDrawer(false);
         if (showAddAccountForm) setShowAddAccountForm(false);
       } catch (err) {
         // 失败展示后端「未设置密码/弱密码」原文
@@ -278,7 +302,9 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
     });
     setEditingUserId(user.id);
     setShowForm(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (!isCollectorsMode) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -358,9 +384,10 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
       const ok = await persistOrAlert({ users: nextUsers });
       if (!ok) return;
       
-      // If editing existing user, still use onUpdatePassword for clarity/legacy
+      // 管理员修改他人密码显式走 isAdminReset（最终权限由后端鉴权校验）；修改本人默认走 Token 用户
       if (editingUserId && formData.password) {
-        const pwSuccess = await onUpdatePassword(formData.id, formData.password, formData.oldPassword);
+        const isAdminReset = formData.id !== user.id;
+        const pwSuccess = await onUpdatePassword(formData.id, formData.password, formData.oldPassword, isAdminReset);
         if (!pwSuccess) {
           throw new Error('密码修改失败，请重试');
         }
@@ -802,6 +829,82 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
     }
   };
 
+  /**
+   * 打开人员调动弹窗（仅在职采集主体可调动；无写权直接拒绝）
+   */
+  const openTransferModal = (targetUser: User) => {
+    if (!isCollectorsWriter(user)) {
+      showAlert('权限不足：无权维护采集主体，无法执行调动操作。');
+      return;
+    }
+    if (targetUser.userStatus === 'inactive') {
+      showAlert('离职人员不可办理调动。');
+      return;
+    }
+    setTransferringUser(targetUser);
+    setTransferTargetCenter('');
+  };
+
+  const transferCurrentCenter = useMemo(() => {
+    if (!transferringUser) return '';
+    return resolveBusinessUnitName(transferringUser.center, effectiveBusinessUnits) || transferringUser.center || '';
+  }, [transferringUser, effectiveBusinessUnits]);
+
+  const transferTargetOptions = useMemo(() => {
+    if (!transferringUser) return [];
+    return effectiveBusinessUnits.filter(unit => {
+      if (transferCurrentCenter && businessUnitLabelsEqual(unit, transferCurrentCenter)) return false;
+      if (transferringUser.center && businessUnitLabelsEqual(unit, transferringUser.center)) return false;
+      return true;
+    });
+  }, [transferringUser, effectiveBusinessUnits, transferCurrentCenter]);
+
+  /**
+   * 提交人员调动（帐随人走：只替换 center 为单一目标单元，id/userId/name/category/role/salaryPackage/userStatus 不变）
+   */
+  const handleTransferSubmit = async () => {
+    if (!transferringUser || isSyncing.current) return;
+    if (!isCollectorsWriter(user)) {
+      return showAlert('权限不足：无权维护采集主体。');
+    }
+    if (transferringUser.userStatus === 'inactive') {
+      return showAlert('离职人员不可办理调动。');
+    }
+
+    const targetCenter = transferTargetCenter.trim();
+    if (!targetCenter) {
+      return showAlert('请选择目标经营单元。');
+    }
+    if (
+      (transferCurrentCenter && businessUnitLabelsEqual(targetCenter, transferCurrentCenter)) ||
+      (transferringUser.center && businessUnitLabelsEqual(targetCenter, transferringUser.center))
+    ) {
+      return showAlert('目标经营单元不能与当前经营单元相同。');
+    }
+
+    const userToTransfer = transferringUser;
+    const nextUsers = users.map(u =>
+      u.id === userToTransfer.id ? { ...u, center: targetCenter } : u
+    );
+
+    isSyncing.current = true;
+    setIsTransferSubmitting(true);
+    try {
+      const ok = await persistOrAlert({ users: nextUsers });
+      if (!ok) return;
+
+      onUpdateUsers(nextUsers);
+      toast.success(`${userToTransfer.name} 已调动至 ${targetCenter}，账号不变`);
+      setTransferringUser(null);
+      setTransferTargetCenter('');
+    } catch (err) {
+      showAlert(`调动同步失败：${(err as Error).message || '未知错误'}`);
+    } finally {
+      isSyncing.current = false;
+      setIsTransferSubmitting(false);
+    }
+  };
+
   const deleteUser = async (userId: string) => {
     const canDelete = isCollectorsMode ? isCollectorsWriter(user) : isSystemAdmin(user);
     if (!canDelete) return showAlert(isCollectorsMode ? '权限不足：无权维护采集主体。' : '权限不足：仅系统管理员有权操作。');
@@ -927,34 +1030,6 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 animate-in slide-in-from-bottom-4">
         {isCollectorsMode ? (
           <>
-            <div className="lg:col-span-4 space-y-8">
-              <Card title="新增 采集主体" className={`p-6 ${UI_TOKENS.RADIUS_PANEL} border-2 border-blue-50 bg-blue-50/20 shadow-sm`}>
-            <div className="flex justify-end gap-2 mb-4">
-              <button
-                onClick={() => {
-                  const templateData = [{
-                    '工号': 'U001',
-                    '姓名': '张三',
-                    '登录账号': 'zhangsan',
-                    '角色': '普通用户',
-                    '经营单元': '研发部',
-                    '职级': '初产专',
-                    '工资包类型': '收款工资包'
-                  }];
-                  exportJsonToExcel(templateData, '人事池模板', '人事池导入模板.xlsx');
-                }}
-                className="bg-slate-50 text-slate-600 border border-slate-200 px-4 py-1 rounded-full font-black shadow-sm hover:bg-slate-100 transition-all flex items-center space-x-2 text-[10px] uppercase tracking-widest active:scale-95"
-              >
-                <span>模板</span>
-              </button>
-              <button 
-                onClick={() => fileInputRef.current?.click()}
-                className="bg-emerald-600 text-white px-4 py-1 rounded-full font-black shadow-lg hover:bg-emerald-700 transition-all flex items-center space-x-2 text-[10px] uppercase tracking-widest active:scale-95"
-              >
-                <span>导入</span>
-                <span className="text-xs">↑</span>
-              </button>
-            </div>
             <input 
               type="file" 
               ref={fileInputRef} 
@@ -962,322 +1037,205 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
               accept=".xlsx, .xls" 
               className="hidden" 
             />
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">工号</p>
-                  <input type="text" placeholder="工号" value={newUserFormData.id} onChange={e => setNewUserFormData({...newUserFormData, id: e.target.value})} className="bg-white border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none text-[10px] w-full" />
-                </div>
-                <div className="space-y-1">
-                  <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">姓名</p>
-                  <input type="text" placeholder="姓名" value={newUserFormData.name} onChange={e => setNewUserFormData({...newUserFormData, name: e.target.value})} className="bg-white border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none text-[10px] w-full" />
-                </div>
-              </div>
-              
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">
-                    {newUserFormData.category === 'VP' ? '经营单元 (VP 多选)' : '经营单元'}
-                  </p>
-                  {newUserFormData.category === 'VP' ? (
-                    <div className="bg-white border border-slate-200 rounded-xl p-2 space-y-1">
-                      {effectiveBusinessUnits.map(unit => {
-                        const selectedCenters = parseCenterList(newUserFormData.center);
-                        const unitUpper = unit.trim().toUpperCase();
-                        const isChecked = selectedCenters.includes(unitUpper);
-                        return (
-                          <label key={unit} className="flex items-center space-x-2 text-[10px] font-bold text-slate-700 cursor-pointer hover:bg-slate-50 p-1 rounded">
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={e => {
-                                let nextList = [...selectedCenters];
-                                if (e.target.checked) {
-                                  if (!nextList.includes(unitUpper)) nextList.push(unitUpper);
-                                } else {
-                                  nextList = nextList.filter(c => c !== unitUpper);
-                                }
-                                setNewUserFormData({ ...newUserFormData, center: nextList.join(', ') });
-                              }}
-                              className="rounded text-blue-600 focus:ring-blue-500"
-                            />
-                            <span>{unit}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <select value={newUserFormData.center} onChange={e => setNewUserFormData({...newUserFormData, center: e.target.value})} className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none text-[10px]">
-                      <option value="">指派单元...</option>
-                      {effectiveBusinessUnits.map(c => <option key={c} value={c}>{c}</option>)}
-                    </select>
-                  )}
-                </div>
-                <div className="space-y-1">
-                  <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">职级</p>
-                  <select value={newUserFormData.category} onChange={e => {
-                    const cat = e.target.value as any;
-                    const config = RANK_CONFIG[cat];
-                    setNewUserFormData({
-                      ...newUserFormData, 
-                      category: cat,
-                      salaryPackageType: (config?.salaryType as any) || newUserFormData.salaryPackageType
-                    });
-                  }} className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none text-[10px]">
-                    {RANK_DICTIONARY.map(rank => <option key={rank} value={rank}>{rank}</option>)}
-                  </select>
-                </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">工资包类型</p>
-                  <select value={newUserFormData.salaryPackageType} onChange={e => setNewUserFormData({...newUserFormData, salaryPackageType: e.target.value as any})} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-2 font-bold outline-none text-[10px]">
-                    <option value="收款工资包">收款工资包</option>
-                    <option value="产值工资包">产值工资包</option>
-                    <option value="经管员工资包">经管员工资包</option>
-                    <option value="NPC工资包">NPC工资包</option>
-                    <option value="VP工资包">VP工资包</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">工资包数值</p>
-                  <input type="number" placeholder="工资包数值" value={newUserFormData.salaryPackage === 0 ? '' : newUserFormData.salaryPackage} onChange={e => setNewUserFormData({...newUserFormData, salaryPackage: e.target.value === '' ? 0 : Number(e.target.value)})} className="bg-white border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none text-[10px] w-full" />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">初始密码</p>
-                <input type="password" placeholder="设置初始密码 (默认66668888)" value={newUserFormData.password} onChange={e => setNewUserFormData({...newUserFormData, password: e.target.value})} className="bg-white border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none text-[10px] w-full" />
-              </div>
-
-              <button onClick={handleCreateUser} className="w-full bg-blue-600 text-white font-black py-3 rounded-xl text-[10px] tracking-widest hover:bg-blue-700 transition-all mt-2">注入采集主体矩阵</button>
-            </div>
-          </Card>
-        </div>
-
-        <div className="lg:col-span-8 space-y-8">
-          {showForm && (
-            <Card className={`p-8 ${UI_TOKENS.RADIUS_PANEL} border-2 border-blue-100 shadow-xl bg-white animate-in zoom-in-95 duration-200`}>
-              <form onSubmit={handleSubmit} className="space-y-6">
-                 <h4 className="font-black text-slate-800 text-sm">采集主体参数</h4>
-                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1">登录账号</p>
-                      <input type="text" placeholder="loginid" value={formData.userId} onChange={e => setFormData({...formData, userId: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
+            <div className="lg:col-span-12 space-y-6">
+              <div className="space-y-5">
+                {/* 顶部工具栏：左侧筛选 + 右侧操作主按钮 */}
+                <div className="flex flex-wrap items-center justify-between gap-4 bg-white border border-slate-200/80 rounded-2xl px-4 py-3 shadow-2xs">
+                  <div className="flex items-center flex-wrap gap-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setActiveCategory('全部')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeCategory === '全部' ? 'bg-slate-900 text-white shadow-xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'}`}
+                      >
+                        全部
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveCategory('采集主体')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeCategory === '采集主体' ? 'bg-slate-900 text-white shadow-xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'}`}
+                      >
+                        采集主体
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveCategory('管理与VP')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeCategory === '管理与VP' ? 'bg-slate-900 text-white shadow-xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'}`}
+                      >
+                        管理与VP
+                      </button>
                     </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">工号 (必填)</p>
-                      <input type="text" placeholder="工号" value={formData.id} onChange={e => setFormData({...formData, id: e.target.value})} disabled={!!editingUserId} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">姓名 (必填)</p>
-                      <input type="text" placeholder="名称" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">
-                        {formData.category === 'VP' ? '指派经营单元 (VP 多选)' : '指派经营单元'}
-                      </p>
-                      {formData.category === 'VP' ? (
-                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 space-y-1">
-                          {effectiveBusinessUnits.map(unit => {
-                            const selectedCenters = parseCenterList(formData.center);
-                            const unitUpper = unit.trim().toUpperCase();
-                            const isChecked = selectedCenters.includes(unitUpper);
-                            return (
-                              <label key={unit} className="flex items-center space-x-2 text-xs font-bold text-slate-700 cursor-pointer hover:bg-slate-100 p-1 rounded">
-                                <input
-                                  type="checkbox"
-                                  checked={isChecked}
-                                  onChange={e => {
-                                    let nextList = [...selectedCenters];
-                                    if (e.target.checked) {
-                                      if (!nextList.includes(unitUpper)) nextList.push(unitUpper);
-                                    } else {
-                                      nextList = nextList.filter(c => c !== unitUpper);
-                                    }
-                                    setFormData({ ...formData, center: nextList.join(', ') });
-                                  }}
-                                  className="rounded text-blue-600 focus:ring-blue-500"
-                                />
-                                <span>{unit}</span>
-                              </label>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <select value={formData.center} onChange={e => setFormData({...formData, center: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs">
-                          <option value="">未分类 / 全域</option>
-                          {effectiveBusinessUnits.map(c => <option key={c} value={c}>{c}</option>)}
-                        </select>
+                    <div className="relative min-w-[200px]">
+                      <input 
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="搜索姓名/工号/单元..."
+                        className="w-full min-h-[38px] bg-slate-50/70 border border-slate-200 rounded-lg px-3 py-1.5 pr-7 text-[13px] font-medium text-slate-800 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 outline-none transition-all placeholder:text-slate-400"
+                      />
+                      {searchQuery && (
+                        <button 
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 font-bold"
+                          title="清空搜索"
+                        >
+                          ×
+                        </button>
                       )}
                     </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">职级</p>
-                      <select value={formData.category} onChange={e => {
-                        const cat = e.target.value as any;
-                        const config = RANK_CONFIG[cat];
-                        setFormData({
-                          ...formData, 
-                          category: cat,
-                          salaryPackageType: (config?.salaryType as any) || formData.salaryPackageType
-                        });
-                      }} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs">
-                        {RANK_DICTIONARY.map(cat => <option key={cat} value={cat}>{cat}</option>)}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">工资包类型</p>
-                      <select value={formData.salaryPackageType} onChange={e => setFormData({...formData, salaryPackageType: e.target.value as any})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs">
-                        {['收款工资包', '产值工资包', '经管员工资包', 'NPC工资包', 'VP工资包'].map(type => <option key={type} value={type}>{type}</option>)}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">工资包数值</p>
-                      <input type="number" placeholder="工资包数值" value={formData.salaryPackage === 0 ? '' : formData.salaryPackage} onChange={e => setFormData({...formData, salaryPackage: e.target.value === '' ? 0 : Number(e.target.value)})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
-                    </div>
-                    {editingUserId && formData.id === user.id && (
-                      <div className="space-y-1">
-                        <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">当前密码 (修改自己密码时必填)</p>
-                        <input type="password" placeholder="当前旧密码" value={formData.oldPassword || ''} onChange={e => setFormData({...formData, oldPassword: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
-                      </div>
-                    )}
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">重置密码 (留空则不修改)</p>
-                      <input type="password" placeholder="新密码" value={formData.password} onChange={e => setFormData({...formData, password: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">确认新密码</p>
-                      <input type="password" placeholder="确认密码" value={formData.confirmPassword} onChange={e => setFormData({...formData, confirmPassword: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
-                    </div>
-                 </div>
-                 <div className="flex justify-end space-x-3">
-                   <button type="button" onClick={resetForm} className="px-6 py-3 font-bold text-slate-400 text-xs">取消</button>
-                   <button type="submit" className="bg-blue-600 text-white font-black px-10 py-3 rounded-xl text-xs">{editingUserId ? '保存变更' : '激活人格'}</button>
-                 </div>
-              </form>
-            </Card>
-          )}
-
-          <div className="space-y-4">
-             <div className="flex items-center justify-between gap-4 px-2 flex-wrap">
-               <h4 className="text-[10px] font-black text-slate-800 uppercase tracking-widest flex items-center">
-                 <span className="w-2 h-2 bg-emerald-500 rounded-full mr-2 animate-pulse"></span>
-                 采集主体矩阵
-               </h4>
-                <div className="flex items-center space-x-2 flex-wrap gap-y-2">
-                  <button onClick={() => setActiveCategory('全部')} className={`px-4 py-1.5 rounded-full text-[9px] font-black transition-all ${activeCategory === '全部' ? 'bg-slate-900 text-white shadow-lg' : 'bg-slate-100 text-slate-400'}`}>全部</button>
-                  <button onClick={() => setActiveCategory('采集主体')} className={`px-4 py-1.5 rounded-full text-[9px] font-black transition-all ${activeCategory === '采集主体' ? 'bg-slate-900 text-white shadow-lg' : 'bg-slate-100 text-slate-400'}`}>采集主体</button>
-                  <button onClick={() => setActiveCategory('管理与VP')} className={`px-4 py-1.5 rounded-full text-[9px] font-black transition-all ${activeCategory === '管理与VP' ? 'bg-slate-900 text-white shadow-lg' : 'bg-slate-100 text-slate-400'}`}>管理与VP</button>
-                  <div className="relative ml-2">
-                    <input 
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="搜索姓名/工号/单元..."
-                      className="bg-white border border-slate-200 rounded-md px-3 py-2 text-[13px] font-bold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 outline-none w-36 md:w-52 transition-all h-10 placeholder:text-[#94a3b8]"
+                    <BusinessDateFilter
+                      month={businessMonth}
+                      onMonthChange={setBusinessMonth}
+                      startDate={startDate}
+                      endDate={endDate}
+                      onDateRangeChange={(s, e) => { setStartDate(s); setEndDate(e); }}
                     />
-                    {searchQuery && (
-                      <button 
-                        onClick={() => setSearchQuery('')}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 font-bold"
-                      >
-                        ×
-                      </button>
-                    )}
                   </div>
-                  <BusinessDateFilter
-                    month={businessMonth}
-                    onMonthChange={setBusinessMonth}
-                    startDate={startDate}
-                    endDate={endDate}
-                    onDateRangeChange={(s, e) => { setStartDate(s); setEndDate(e); }}
-                    className="ml-4"
-                  />
 
+                  {/* 右侧操作组：模板 / 导入 / 主按钮 + 新增采集主体 */}
+                  <div className="flex items-center flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const templateData = [{
+                          '工号': 'U001',
+                          '姓名': '张三',
+                          '登录账号': 'zhangsan',
+                          '角色': '普通用户',
+                          '经营单元': '研发部',
+                          '职级': '初产专',
+                          '工资包类型': '收款工资包'
+                        }];
+                        exportJsonToExcel(templateData, '人事池模板', '人事池导入模板.xlsx');
+                      }}
+                      className="min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 hover:text-slate-900 transition-colors"
+                    >
+                      模板
+                    </button>
+                    <button 
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200/80 hover:bg-slate-200/80 transition-colors inline-flex items-center gap-1"
+                    >
+                      <span>导入</span>
+                      <span className="text-xs leading-none">↑</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateDrawer(true)}
+                      className="min-h-[38px] px-4 py-2 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 shadow-xs transition-colors active:scale-[0.98] inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4 shrink-0" />
+                      <span>新增采集主体</span>
+                    </button>
+                  </div>
                 </div>
-             </div>
-             <div className="space-y-8">
-               {(() => {
-                  const collectors = filteredUsers.filter(u => u.category?.includes('专') || u.role === Role.RevenueCollector || u.role === Role.ValueCollector || activeCategory !== '采集主体');
-                  const groups: Record<string, User[]> = {};
-                  effectiveBusinessUnits.forEach(unit => { groups[unit] = []; });
-                  collectors.forEach(u => {
-                    const resolved = resolveBusinessUnitName(u.center, effectiveBusinessUnits);
-                    const center = resolved || u.center || '未分配经营单元';
-                    if (!groups[center]) groups[center] = [];
-                    groups[center].push(u);
-                  });
-                  return Object.entries(groups).sort(([a], [b]) => {
-                    if (a === '未分配经营单元') return 1;
-                    if (b === '未分配经营单元') return -1;
-                    return a.localeCompare(b);
-                  }).map(([center, centerUsers], idx) => (
-                  <div key={idx} className="space-y-4">
-                    <h5 className="text-xs font-black text-slate-700 tracking-widest uppercase border-b border-slate-100 pb-2 flex items-center">
-                      <span className="w-1.5 h-1.5 rounded-full bg-blue-500 mr-2"></span>
-                      {center} <span className="ml-2 text-[9px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-mono font-bold">{centerUsers.length} 人</span>
-                    </h5>
-                    
+
+                {/* 全宽分组列表 */}
+                <div className="space-y-8">
+                  {(() => {
+                    const collectors = filteredUsers.filter(u => u.category?.includes('专') || u.role === Role.RevenueCollector || u.role === Role.ValueCollector || activeCategory !== '采集主体');
+                    const groups: Record<string, User[]> = {};
+                    effectiveBusinessUnits.forEach(unit => { groups[unit] = []; });
+                    collectors.forEach(u => {
+                      const resolved = resolveBusinessUnitName(u.center, effectiveBusinessUnits);
+                      const center = resolved || u.center || '未分配经营单元';
+                      if (!groups[center]) groups[center] = [];
+                      groups[center].push(u);
+                    });
+                    return Object.entries(groups).sort(([a], [b]) => {
+                      if (a === '未分配经营单元') return 1;
+                      if (b === '未分配经营单元') return -1;
+                      return a.localeCompare(b);
+                    }).map(([center, centerUsers], idx) => (
+                    <div key={idx} className="space-y-3">
+                      <h5 className="text-xs font-bold text-slate-700 tracking-wide border-b border-slate-100 pb-2 flex items-center gap-2">
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                        <span className="truncate" title={center}>{center}</span>
+                        <span className="text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md font-mono font-semibold">{centerUsers.length} 人</span>
+                      </h5>
+                      
                       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
                         <div className="overflow-x-auto">
                           <table className="w-full text-center border-collapse">
                             <thead>
-                              <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase tracking-wider">
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">{TERMINOLOGY.LOGIN_ID}</th>
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">姓名</th>
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">{TERMINOLOGY.BUSINESS_UNIT}</th>
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">{TERMINOLOGY.USER_RANK}</th>
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">月刚性工资包</th>
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">在职状态</th>
-                                <th className="py-2.5 px-4 text-center whitespace-nowrap">管理操作</th>
+                              <tr className="bg-slate-50/90 border-b border-slate-200 text-xs font-semibold text-slate-500">
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">{TERMINOLOGY.LOGIN_ID}</th>
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">姓名</th>
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">{TERMINOLOGY.BUSINESS_UNIT}</th>
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">{TERMINOLOGY.USER_RANK}</th>
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">月刚性工资包</th>
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">在职状态</th>
+                                <th className="py-3.5 px-5 text-center whitespace-nowrap">管理操作</th>
                               </tr>
                             </thead>
-                            <tbody className="divide-y divide-slate-100 text-xs">
+                            <tbody className="divide-y divide-slate-100 text-[13px]">
                               {centerUsers.length === 0 ? (
                                 <tr>
-                                  <td colSpan={7} className="px-6 py-20 text-center text-slate-300 font-bold uppercase text-[10px] tracking-widest">{UI_LABELS.EMPTY_MEMBERS}</td>
+                                  <td colSpan={7} className="px-6 py-16 text-center text-slate-400 font-medium text-xs">{UI_LABELS.EMPTY_MEMBERS}</td>
                                 </tr>
                               ) : (
                                 centerUsers.map((u) => {
                                   const isInactive = u.userStatus === 'inactive';
                                   return (
-                                    <tr key={u.id} className={`hover:bg-slate-50/70 transition-colors ${isInactive ? 'opacity-60 bg-slate-50/50' : ''}`}>
-                                      <td className="py-2.5 px-4 font-mono text-slate-500 font-bold text-[11px] whitespace-nowrap">{u.id}</td>
-                                      <td className="py-2.5 px-4 whitespace-nowrap">
-                                        <div className="flex items-center justify-center space-x-2">
-                                          <div className="w-6 h-6 bg-slate-900 rounded-md flex items-center justify-center text-xs text-white overflow-hidden shrink-0">
+                                    <tr key={u.id} className={`min-h-[52px] hover:bg-slate-50/80 transition-colors ${isInactive ? 'opacity-65 bg-slate-50/40' : ''}`}>
+                                      <td className="py-3.5 px-5 font-mono text-slate-500 font-semibold text-xs whitespace-nowrap">{u.id}</td>
+                                      <td className="py-3.5 px-5 whitespace-nowrap">
+                                        <div className="flex items-center justify-center gap-2.5">
+                                          <div className="w-7 h-7 bg-slate-900 rounded-lg flex items-center justify-center text-xs text-white overflow-hidden shrink-0">
                                             {u.avatar ? <img src={u.avatar} className="w-full h-full object-cover" /> : getRoleIcon(u.role)}
                                           </div>
-                                          <span className="font-black text-slate-900">{u.name}</span>
+                                          <span className="font-semibold text-slate-900 truncate max-w-[160px]" title={u.name}>{u.name}</span>
                                         </div>
                                       </td>
-                                      <td className="py-2.5 px-4 text-slate-600 font-bold whitespace-nowrap">{center}</td>
-                                      <td className="py-2.5 px-4 whitespace-nowrap">
-                                        <Badge className="text-[8px] px-2 py-0.5 bg-blue-50 text-blue-600 border-none">{u.category}</Badge>
+                                      <td className="py-3.5 px-5 text-slate-600 font-medium whitespace-nowrap">{center}</td>
+                                      <td className="py-3.5 px-5 whitespace-nowrap">
+                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200/70 text-xs font-medium">
+                                          {u.category}
+                                        </span>
                                       </td>
-                                      <td className="py-2.5 px-4 font-mono font-bold text-slate-800 whitespace-nowrap">
+                                      <td className="py-3.5 px-5 font-mono font-semibold text-slate-800 whitespace-nowrap">
                                         {formatMoney(u.salaryPackage || 0)}
                                       </td>
-                                      <td className="py-2.5 px-4 whitespace-nowrap">
+                                      <td className="py-3.5 px-5 whitespace-nowrap">
                                         {isInactive ? (
-                                          <span className="inline-flex items-center px-2 py-0.5 rounded text-[9px] font-black bg-rose-50 text-rose-600 border border-rose-200">
+                                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-medium bg-slate-100 text-slate-500 border border-slate-200">
                                             离职 {u.resignDate ? `(${u.resignDate})` : ''}
                                           </span>
                                         ) : (
-                                          <span className="inline-flex items-center px-2 py-0.5 rounded text-[9px] font-black bg-emerald-50 text-emerald-600 border border-emerald-200">
+                                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
                                             在职
                                           </span>
                                         )}
                                       </td>
-                                      <td className="py-2.5 px-4 whitespace-nowrap">
-                                        <div className="flex items-center justify-center space-x-2">
-                                          <button onClick={() => handleEdit(u)} className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded text-[10px] font-black transition-colors">
+                                      <td className="py-3.5 px-5 whitespace-nowrap">
+                                        <div className="flex items-center justify-center gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleEdit(u)}
+                                            className="px-1.5 py-1 text-blue-600 hover:text-blue-700 hover:underline text-xs font-semibold transition-colors"
+                                          >
                                             属性
                                           </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => openTransferModal(u)}
+                                            disabled={isInactive}
+                                            title={isInactive ? '离职人员不可调动' : '调动至其他经营单元（帐随人走）'}
+                                            className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                                              isInactive
+                                                ? 'bg-slate-50 text-slate-400 border-slate-200/60 cursor-not-allowed'
+                                                : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700 border-slate-200/80'
+                                            }`}
+                                          >
+                                            调动
+                                          </button>
                                           <button 
+                                            type="button"
                                             onClick={() => toggleUserStatus(u)} 
-                                            className={`px-2 py-1 ${isInactive ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-600' : 'bg-orange-50 hover:bg-orange-100 text-orange-600'} rounded text-[10px] font-black transition-colors`}
+                                            className="px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200/80 transition-colors"
                                           >
                                             {isInactive ? '复职' : '离职'}
                                           </button>
@@ -1291,11 +1249,11 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
                           </table>
                         </div>
                       </div>
-                  </div>
-                ))})()}
-             </div>
-          </div>
-        </div>
+                    </div>
+                  ))})()}
+                </div>
+              </div>
+            </div>
 
         <div className="lg:col-span-12 space-y-8 mt-12 pb-12">
           <Card title="经营单元经理" className={`p-8 ${UI_TOKENS.RADIUS_PANEL} border-2 border-slate-100 shadow-sm`}>
@@ -1463,7 +1421,7 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
                       </div>
                     )}
                     <div className="space-y-1">
-                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">重置密码 (留空则不修改)</p>
+                      <p className="text-[8px] font-bold text-slate-400 ml-1 uppercase">重置密码 (留空则不改)</p>
                       <input type="password" placeholder="新密码" value={formData.password} onChange={e => setFormData({...formData, password: e.target.value})} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-bold text-xs" />
                     </div>
                     <div className="space-y-1">
@@ -1604,20 +1562,10 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
 
         {/* Permissions */}
         <div className="lg:col-span-12 mt-8">
-           <Card title="组件访问权限矩阵 (RBAC 控制中心)" className={`p-8 ${UI_TOKENS.RADIUS_PANEL} border border-slate-100 shadow-sm overflow-hidden`}>
+           <Card title="访问权限配置 (RBAC)" className={`p-6 md:p-8 ${UI_TOKENS.RADIUS_PANEL} border border-slate-100 shadow-sm overflow-hidden`}>
              <div className="space-y-6">
-               {/* 说明与搜索过滤工具栏 */}
-               <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                 <div className="space-y-1">
-                   <div className="flex items-center gap-2">
-                     <span className="text-base">🔐</span>
-                     <h5 className="font-black text-slate-900 text-xs">RBAC 自定义访问权限控制</h5>
-                   </div>
-                   <p className="text-[11px] text-slate-500 font-medium">
-                     系统管理员可直接在此点选开启或关闭任意成员的组件访问权限。开启后将覆盖其职级默认权限规则，全局实时生效。
-                   </p>
-                 </div>
-                 
+               {/* 搜索过滤工具栏 */}
+               <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
                  <div className="flex items-center gap-2 flex-wrap">
                    <input 
                      type="text" 
@@ -1632,7 +1580,7 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
                          key={cat}
                          type="button"
                          onClick={() => setRbacCategoryFilter(cat)}
-                         className={`px-3 py-1 rounded-lg text-[10px] font-black transition-all ${rbacCategoryFilter === cat ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'}`}
+                         className={`px-3 py-1 rounded-lg text-xs font-bold transition-all ${rbacCategoryFilter === cat ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'}`}
                        >
                          {cat}
                        </button>
@@ -1817,6 +1765,476 @@ const PersonnelPool: React.FC<PersonnelPoolProps> = ({
               </div>
             </div>
           </StandardModal>
+        )}
+
+        {/* 人员调动专供弹窗（帐随人走） */}
+        {transferringUser && (
+          <StandardModal
+            isOpen={!!transferringUser}
+            onClose={() => {
+              if (isTransferSubmitting) return;
+              setTransferringUser(null);
+              setTransferTargetCenter('');
+            }}
+            title={GUARDIAN_MODAL_TITLE}
+            subtitle="人员调动"
+            icon={<span className="text-xl">🔄</span>}
+            maxWidthClassName="max-w-md"
+            zIndexClassName="z-[120]"
+            footer={
+              <>
+                <button
+                  type="button"
+                  disabled={isTransferSubmitting}
+                  onClick={() => {
+                    setTransferringUser(null);
+                    setTransferTargetCenter('');
+                  }}
+                  className="px-6 py-2.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!transferTargetCenter || isTransferSubmitting || transferTargetOptions.length === 0}
+                  onClick={handleTransferSubmit}
+                  className="px-8 py-2.5 text-xs font-black text-white bg-slate-900 rounded-xl hover:bg-slate-800 transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isTransferSubmitting ? '调动中...' : '确认调动'}
+                </button>
+              </>
+            }
+          >
+            <div className="flex flex-col gap-4">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-100 grid grid-cols-2 gap-3">
+                <div className="min-w-0">
+                  <p className="text-[10px] text-slate-400 font-bold mb-0.5">姓名</p>
+                  <p className="text-sm font-black text-slate-900 truncate" title={transferringUser.name}>
+                    {transferringUser.name}
+                  </p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] text-slate-400 font-bold mb-0.5">工号</p>
+                  <p className="text-sm font-mono font-bold text-slate-800 truncate" title={transferringUser.id}>
+                    {transferringUser.id}
+                  </p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] text-slate-400 font-bold mb-0.5">当前经营单元</p>
+                  <p
+                    className="text-xs font-bold text-slate-700 truncate"
+                    title={transferCurrentCenter || '未分配经营单元'}
+                  >
+                    {transferCurrentCenter || '未分配经营单元'}
+                  </p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[10px] text-slate-400 font-bold mb-0.5">登录账号</p>
+                  <p
+                    className="text-xs font-mono font-bold text-slate-700 truncate"
+                    title={transferringUser.userId || transferringUser.id}
+                  >
+                    {transferringUser.userId || transferringUser.id}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[10px] font-bold text-slate-500 ml-1">
+                  目标经营单元 <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={transferTargetCenter}
+                  onChange={(e) => setTransferTargetCenter(e.target.value)}
+                  disabled={isTransferSubmitting || transferTargetOptions.length === 0}
+                  className="w-full min-h-[42px] bg-white border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 disabled:bg-slate-100 disabled:text-slate-400"
+                >
+                  <option value="">
+                    {transferTargetOptions.length === 0 ? '暂无可调入的其他经营单元' : '请选择目标经营单元...'}
+                  </option>
+                  {transferTargetOptions.map((unit) => (
+                    <option key={unit} value={unit}>
+                      {unit}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="p-3.5 bg-blue-50 rounded-xl border border-blue-100">
+                <p className="text-[11px] leading-relaxed text-blue-700 font-medium">
+                  帐随人走说明：调动仅变更所属经营单元，工号、登录账号、姓名、职级、工资包及历史产值/消耗流水归属均保持不变。
+                </p>
+              </div>
+            </div>
+          </StandardModal>
+        )}
+
+        {/* 采集主体参数编辑弹窗 */}
+        {showForm && isCollectorsMode && (
+          <StandardModal
+            isOpen={showForm}
+            onClose={resetForm}
+            title="采集主体参数"
+            subtitle={editingUserId ? `${formData.name || '未命名'} (${formData.id})` : '维护采集主体属性配置'}
+            icon={<span className="text-xl">⚙️</span>}
+            maxWidthClassName="max-w-3xl"
+            zIndexClassName="z-[120]"
+            footer={
+              <div className="flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={resetForm}
+                  className="px-6 py-2.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  form="collector-edit-form"
+                  className="px-8 py-2.5 text-xs font-black text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors shadow-sm"
+                >
+                  {editingUserId ? '保存变更' : '激活人格'}
+                </button>
+              </div>
+            }
+          >
+            <form id="collector-edit-form" onSubmit={handleSubmit} className="flex flex-col gap-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1">登录账号</p>
+                  <input
+                    type="text"
+                    placeholder="loginid"
+                    value={formData.userId}
+                    onChange={e => setFormData({ ...formData, userId: e.target.value })}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">工号 (必填)</p>
+                  <input
+                    type="text"
+                    placeholder="工号"
+                    value={formData.id}
+                    onChange={e => setFormData({ ...formData, id: e.target.value })}
+                    disabled={!!editingUserId}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">姓名 (必填)</p>
+                  <input
+                    type="text"
+                    placeholder="名称"
+                    value={formData.name}
+                    onChange={e => setFormData({ ...formData, name: e.target.value })}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">
+                    {formData.category === 'VP' ? '指派经营单元 (VP 多选)' : '指派经营单元'}
+                  </p>
+                  {formData.category === 'VP' ? (
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 flex flex-col gap-1 max-h-40 overflow-y-auto">
+                      {effectiveBusinessUnits.map(unit => {
+                        const selectedCenters = parseCenterList(formData.center);
+                        const unitUpper = unit.trim().toUpperCase();
+                        const isChecked = selectedCenters.includes(unitUpper);
+                        return (
+                          <label key={unit} className="flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer hover:bg-slate-100 p-1 rounded">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={e => {
+                                let nextList = [...selectedCenters];
+                                if (e.target.checked) {
+                                  if (!nextList.includes(unitUpper)) nextList.push(unitUpper);
+                                } else {
+                                  nextList = nextList.filter(c => c !== unitUpper);
+                                }
+                                setFormData({ ...formData, center: nextList.join(', ') });
+                              }}
+                              className="rounded text-blue-600 focus:ring-blue-500"
+                            />
+                            <span className="truncate" title={unit}>{unit}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <select
+                      value={formData.center}
+                      onChange={e => setFormData({ ...formData, center: e.target.value })}
+                      className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                    >
+                      <option value="">未分类 / 全域</option>
+                      {effectiveBusinessUnits.map(c => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  )}
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">职级</p>
+                  <select
+                    value={formData.category}
+                    onChange={e => {
+                      const cat = e.target.value as any;
+                      const config = RANK_CONFIG[cat];
+                      setFormData({
+                        ...formData,
+                        category: cat,
+                        salaryPackageType: (config?.salaryType as any) || formData.salaryPackageType
+                      });
+                    }}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  >
+                    {RANK_DICTIONARY.map(cat => <option key={cat} value={cat}>{cat}</option>)}
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">工资包类型</p>
+                  <select
+                    value={formData.salaryPackageType}
+                    onChange={e => setFormData({ ...formData, salaryPackageType: e.target.value as any })}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  >
+                    {['收款工资包', '产值工资包', '经管员工资包', 'NPC工资包', 'VP工资包'].map(type => <option key={type} value={type}>{type}</option>)}
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">工资包数值</p>
+                  <input
+                    type="number"
+                    placeholder="工资包数值"
+                    value={formData.salaryPackage === 0 ? '' : formData.salaryPackage}
+                    onChange={e => setFormData({ ...formData, salaryPackage: e.target.value === '' ? 0 : Number(e.target.value) })}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+                {editingUserId && formData.id === user.id && (
+                  <div className="flex flex-col gap-1">
+                    <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">当前密码 (修改自己密码时必填)</p>
+                    <input
+                      type="password"
+                      placeholder="当前旧密码"
+                      value={formData.oldPassword || ''}
+                      onChange={e => setFormData({ ...formData, oldPassword: e.target.value })}
+                      className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                    />
+                  </div>
+                )}
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">重置密码 (留空则不改)</p>
+                  <input
+                    type="password"
+                    placeholder="新密码"
+                    value={formData.password}
+                    onChange={e => setFormData({ ...formData, password: e.target.value })}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <p className="text-[10px] font-bold text-slate-400 ml-1 uppercase">确认新密码</p>
+                  <input
+                    type="password"
+                    placeholder="确认密码"
+                    value={formData.confirmPassword}
+                    onChange={e => setFormData({ ...formData, confirmPassword: e.target.value })}
+                    className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 font-bold text-xs text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+              </div>
+            </form>
+          </StandardModal>
+        )}
+
+        {/* 新增采集主体右侧滑出抽屉（Drawer） */}
+        {showCreateDrawer && isCollectorsMode && (
+          <div
+            className="fixed inset-0 z-[105] flex justify-end bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-200"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setShowCreateDrawer(false);
+              }
+            }}
+          >
+            <aside
+              role="dialog"
+              aria-modal="true"
+              aria-label="新增采集主体"
+              className="relative w-full max-w-md bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col animate-in slide-in-from-right duration-200"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* 抽屉顶部 */}
+              <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between shrink-0 bg-white">
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-slate-900 truncate">新增采集主体</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">填写成员基础信息、所属单元与工资包配置</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateDrawer(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors shrink-0"
+                  aria-label="关闭抽屉"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* 抽屉表单主体 */}
+              <div className="flex-1 overflow-y-auto px-6 py-5 flex flex-col gap-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-slate-600">
+                      工号 <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="例如：SH08"
+                      value={newUserFormData.id}
+                      onChange={e => setNewUserFormData({ ...newUserFormData, id: e.target.value })}
+                      className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-slate-600">
+                      姓名 <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="输入成员姓名"
+                      value={newUserFormData.name}
+                      onChange={e => setNewUserFormData({ ...newUserFormData, name: e.target.value })}
+                      className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-600">
+                    {newUserFormData.category === 'VP' ? '经营单元 (VP 多选)' : '经营单元'}
+                  </label>
+                  {newUserFormData.category === 'VP' ? (
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex flex-col gap-1 max-h-40 overflow-y-auto">
+                      {effectiveBusinessUnits.map(unit => {
+                        const selectedCenters = parseCenterList(newUserFormData.center);
+                        const unitUpper = unit.trim().toUpperCase();
+                        const isChecked = selectedCenters.includes(unitUpper);
+                        return (
+                          <label key={unit} className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer hover:bg-white p-1.5 rounded">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={e => {
+                                let nextList = [...selectedCenters];
+                                if (e.target.checked) {
+                                  if (!nextList.includes(unitUpper)) nextList.push(unitUpper);
+                                } else {
+                                  nextList = nextList.filter(c => c !== unitUpper);
+                                }
+                                setNewUserFormData({ ...newUserFormData, center: nextList.join(', ') });
+                              }}
+                              className="rounded text-blue-600 focus:ring-blue-500"
+                            />
+                            <span className="truncate" title={unit}>{unit}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <select
+                      value={newUserFormData.center}
+                      onChange={e => setNewUserFormData({ ...newUserFormData, center: e.target.value })}
+                      className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                    >
+                      <option value="">指派单元...</option>
+                      {effectiveBusinessUnits.map(c => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-slate-600">
+                      职级 <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={newUserFormData.category}
+                      onChange={e => {
+                        const cat = e.target.value as any;
+                        const config = RANK_CONFIG[cat];
+                        setNewUserFormData({
+                          ...newUserFormData,
+                          category: cat,
+                          salaryPackageType: (config?.salaryType as any) || newUserFormData.salaryPackageType
+                        });
+                      }}
+                      className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                    >
+                      {RANK_DICTIONARY.map(rank => <option key={rank} value={rank}>{rank}</option>)}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-semibold text-slate-600">工资包类型</label>
+                    <select
+                      value={newUserFormData.salaryPackageType}
+                      onChange={e => setNewUserFormData({ ...newUserFormData, salaryPackageType: e.target.value as any })}
+                      className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                    >
+                      <option value="收款工资包">收款工资包</option>
+                      <option value="产值工资包">产值工资包</option>
+                      <option value="经管员工资包">经管员工资包</option>
+                      <option value="NPC工资包">NPC工资包</option>
+                      <option value="VP工资包">VP工资包</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-600">工资包数值</label>
+                  <input
+                    type="number"
+                    placeholder="输入单月刚性工资包数值"
+                    value={newUserFormData.salaryPackage === 0 ? '' : newUserFormData.salaryPackage}
+                    onChange={e => setNewUserFormData({ ...newUserFormData, salaryPackage: e.target.value === '' ? 0 : Number(e.target.value) })}
+                    className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 font-mono outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-slate-600">
+                    初始密码 <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="password"
+                    placeholder="设置初始密码 (自动建号职级默认 66668888)"
+                    value={newUserFormData.password}
+                    onChange={e => setNewUserFormData({ ...newUserFormData, password: e.target.value })}
+                    className="w-full min-h-[40px] bg-white border border-slate-200 rounded-lg px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+                  />
+                </div>
+              </div>
+
+              {/* 抽屉底部操作区 */}
+              <div className="px-6 py-4 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateDrawer(false)}
+                  className="px-5 py-2.5 text-xs font-semibold text-slate-600 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateUser}
+                  className="px-6 py-2.5 text-xs font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 shadow-xs transition-colors active:scale-[0.98]"
+                >
+                  确认新增
+                </button>
+              </div>
+            </aside>
+          </div>
         )}
       </>
   );

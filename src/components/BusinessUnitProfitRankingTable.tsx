@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { User, ValueCreationLog, MiningResource, InternalTransaction } from '../../types';
-import { computeBusinessUnitProfitRanking, UnitRankingRow } from '../utils/businessUnitProfitRanking';
+import { computeBusinessUnitProfitRanking, getUnitManagers, UnitRankingRow } from '../utils/businessUnitProfitRanking';
+import { fetchCenterRanking, CenterRankingItem } from '../api/centerRanking';
 import { useCostPrivacy } from '../hooks/useCostPrivacy';
 import { CostPrivacyToggle } from './CostPrivacyToggle';
 import { formatMoney } from '../utils/formatMoney';
@@ -55,19 +56,86 @@ export const BusinessUnitProfitRankingTable: React.FC<BusinessUnitProfitRankingT
   const [viewMode, setViewMode] = useState<'cash' | 'virtual'>('cash');
   const [sortField, setSortField] = useState<RankingSortField | null>(null);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc' | null>(null);
+  const [serverRanking, setServerRanking] = useState<CenterRankingItem[] | null>(null);
+  const [rankingApiFailed, setRankingApiFailed] = useState(false);
   
   // 复选框多选状态
   const [selectedUnitNames, setSelectedUnitNames] = useState<string[]>([]);
 
   const { maskMoney } = useCostPrivacy();
 
-  // 1. 流水注入：若 auditLogs 为空，回退到 logs
+  const isSingleMonthQuery = !startDate && !endDate && Boolean(selectedMonth);
+
+  useEffect(() => {
+    if (!isSingleMonthQuery) {
+      setServerRanking(null);
+      setRankingApiFailed(false);
+      return;
+    }
+
+    let cancelled = false;
+    setRankingApiFailed(false);
+    fetchCenterRanking(selectedMonth)
+      .then((rows) => {
+        if (cancelled) return;
+        setServerRanking(Array.isArray(rows) ? rows : []);
+        setRankingApiFailed(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setServerRanking(null);
+        setRankingApiFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMonth, isSingleMonthQuery]);
+
+  // 1. 流水注入：若 auditLogs 为空，回退到 logs（仅在接口失败或自定义起止区间作为估算备用）
   const effectiveAuditLogs = useMemo(() => {
     return (auditLogs?.length ? auditLogs : logs) || [];
   }, [auditLogs, logs]);
 
-  // 2. 原始计算榜单数据 (CFO 主表口径)
-  const calculatedRankingRows = useMemo(() => {
+  const isEstimateMode = !isSingleMonthQuery || rankingApiFailed || serverRanking === null;
+
+  // 2. 榜单数据：单月优先使用 GET /api/center-ranking?month=YYYY-MM 服务端结果；仅失败或自定义区间回退估算
+  const calculatedRankingRows = useMemo<UnitRankingRow[]>(() => {
+    if (isSingleMonthQuery && !rankingApiFailed && serverRanking !== null) {
+      return serverRanking.map((item, idx) => {
+        const rev = item.revenuePackage ?? 0;
+        const confirmedVal = item.confirmedValuePackage ?? 0;
+        const inTransitVal = item.inTransitValuePackage ?? item.pendingLinkageValuePackage ?? 0;
+        const inc = item.incomeValuePackage ?? (rev + confirmedVal);
+        const inTransitInc = item.inTransitIncomePackage ?? (inc + inTransitVal);
+        const cost = item.costPackage ?? item.totalCost ?? 0;
+        const mProfit = item.monthlyProfit ?? item.row1MonthlyProfit ?? (inc - cost);
+        const yProfit = item.yearlyProfit ?? item.row1YearlyProfit ?? 0;
+        const inTransitMProfit = item.monthlyPnL ?? item.inTransitMonthlyProfit ?? item.row2MonthlyProfit ?? (inTransitInc - cost);
+        const inTransitYProfit = item.yearlyPnL ?? item.inTransitYearlyProfit ?? item.row2YearlyProfit ?? yProfit;
+
+        return {
+          unitName: item.unitName,
+          managers: item.managers || getUnitManagers(item.unitName, users),
+          revenuePackage: rev,
+          confirmedValuePackage: confirmedVal,
+          pendingLinkageValuePackage: inTransitVal,
+          incomeValuePackage: inc,
+          totalCost: item.totalCost ?? cost,
+          costPackage: cost,
+          totalCostOffset: item.totalCostOffset ?? cost,
+          monthlyProfit: mProfit,
+          yearlyProfit: yProfit,
+          inTransitValuePackage: inTransitVal,
+          inTransitIncomePackage: inTransitInc,
+          inTransitMonthlyProfit: inTransitMProfit,
+          inTransitYearlyProfit: inTransitYProfit,
+          rank: item.rank ?? idx + 1,
+          isNoActivity: Boolean(item.isNoActivity),
+        };
+      });
+    }
+
     return computeBusinessUnitProfitRanking(
       units,
       selectedMonth,
@@ -78,23 +146,21 @@ export const BusinessUnitProfitRankingTable: React.FC<BusinessUnitProfitRankingT
       startDate,
       endDate
     );
-  }, [units, selectedMonth, users, effectiveAuditLogs, resources, transactions, startDate, endDate]);
+  }, [
+    isSingleMonthQuery,
+    rankingApiFailed,
+    serverRanking,
+    units,
+    selectedMonth,
+    users,
+    effectiveAuditLogs,
+    resources,
+    transactions,
+    startDate,
+    endDate
+  ]);
 
-  // 3. 动态计算视图下各列的真实渲染数值（计算公式完全保持现有逻辑不变）
-  // 现金视图 vs 虚拟视图：
-  // 现金视图：
-  //   收款包 = revenuePackage
-  //   产兑包 = confirmedValuePackage (现金)
-  //   收产包 = incomeValuePackage (= 收款包 + 产兑包)
-  //   成本包 = costPackage
-  //   月损益 = monthlyProfit (= 收产包 - 成本包)
-  //   年损益 = yearlyProfit (= 当年累计收产包 - 累计成本包)
-  // 虚拟视图：
-  //   收款包 = revenuePackage
-  //   产兑包 = confirmedValuePackage + inTransitValuePackage (虚拟产兑包)
-  //   成本包 = costPackage
-  //   月损益 = inTransitMonthlyProfit (= 虚拟收产包 - 成本包)
-  //   年损益 = inTransitYearlyProfit ?? (yearlyProfit + inTransitValuePackage)
+  // 3. 现金视图（已确权轨：monthlyProfit / yearlyProfit） vs 虚拟视图（含待确权联动轨：monthlyPnL / yearlyPnL）
   const rowsWithViewData = useMemo(() => {
     return calculatedRankingRows.map(row => {
       if (viewMode === 'cash') {
@@ -118,10 +184,10 @@ export const BusinessUnitProfitRankingTable: React.FC<BusinessUnitProfitRankingT
         // 虚拟收产包视图
         const rev = row.revenuePackage || 0;
         const inTransitVal = row.inTransitValuePackage || 0;
-        const val = (row.confirmedValuePackage || 0) + inTransitVal; // 虚拟产兑包 = 确认产兑 + 在途产兑
-        const inc = row.inTransitIncomePackage ?? (row.incomeValuePackage + inTransitVal); // 虚拟收产包 = 现金收产包 + 在途产兑
+        const val = (row.confirmedValuePackage || 0) + inTransitVal;
+        const inc = row.inTransitIncomePackage ?? (row.incomeValuePackage + inTransitVal);
         const cost = row.costPackage ?? row.totalCostOffset ?? 0;
-        const mProfit = row.inTransitMonthlyProfit ?? (inc - cost); // 虚拟月损益 = 虚拟收产包 - 成本包
+        const mProfit = row.inTransitMonthlyProfit ?? (inc - cost);
         const yProfit = row.inTransitYearlyProfit ?? ((row.yearlyProfit || 0) + inTransitVal);
 
         return {
@@ -303,6 +369,15 @@ export const BusinessUnitProfitRankingTable: React.FC<BusinessUnitProfitRankingT
             <span className="px-3 py-1 bg-amber-50 text-amber-700 border border-amber-200/60 rounded-full text-[10px] font-black uppercase tracking-wider whitespace-nowrap">
               筛选：{startDate && endDate ? `${startDate} 至 ${endDate}` : selectedMonth}
             </span>
+
+            {isEstimateMode && (
+              <span
+                className="px-2.5 py-0.5 bg-amber-100 text-amber-800 border border-amber-300 rounded-full text-[10px] font-bold whitespace-nowrap"
+                title={rankingApiFailed ? '排名接口暂不可用，当前展示本地估算数据' : '自定义日期区间，当前展示本地估算数据'}
+              >
+                {rankingApiFailed ? '估算（接口备用）' : '估算（自定义区间）'}
+              </span>
+            )}
 
             {/* 排序重置状态 */}
             {sortField && (

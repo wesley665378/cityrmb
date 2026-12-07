@@ -92,7 +92,7 @@ export interface ConsumptionAuditProps {
   isOpen: boolean;
   onClose: () => void;
   auditData: AuditApiData | null;
-  onConfirm: (id: string, finalConfirmedValue: number, auditNotes: string) => Promise<void>;
+  onConfirm: (id: string, finalConfirmedValue: number, auditNotes: string) => Promise<boolean | void>;
 }
 
 export const ConsumptionAudit: React.FC<ConsumptionAuditProps> = ({
@@ -131,8 +131,10 @@ export const ConsumptionAudit: React.FC<ConsumptionAuditProps> = ({
 
     setIsSubmitting(true);
     try {
-      await onConfirm(formData.id, auditSum, formData.notes || '人工对账确认一致');
-      showAlert(`申报 #${formData.id} 消耗确权对冲核销成功`, onClose);
+      const result = await onConfirm(formData.id, auditSum, formData.notes || '人工对账确认一致');
+      if (result !== false) {
+        showAlert(`申报 #${formData.id} 消耗确权对冲核销成功`, onClose);
+      }
     } catch (error) {
       console.error(error);
       showAlert('系统结算异常，对账记录存回缓存，请重试');
@@ -189,7 +191,7 @@ export const ConsumptionAudit: React.FC<ConsumptionAuditProps> = ({
 
                 <div className="space-y-1">
                   <label className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block">
-                    矿山编号
+                    项目编号
                   </label>
                   <input
                     type="text"

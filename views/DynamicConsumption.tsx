@@ -17,7 +17,6 @@ import { isNonEffectiveHoursEffective } from '../src/utils/employmentStatus';
 import { toast } from 'sonner';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { CityGuardianModal, useCityGuardianModal } from '../src/components/CityGuardianModal';
-import { calculateConsumptionMirrorFields } from '../src/utils/business';
 import { formatCollectorDisplay } from '../src/utils/collector';
 import { formatAuditStatusLabel } from '../src/utils/statusDisplay';
 import { resolveSystemCollectorIdForWrite } from '../src/utils/collector';
@@ -46,13 +45,15 @@ import {
   isLogInFilter,
 } from '../src/utils/dateUtils';
 import { formatAmount, formatRatio, formatPercent } from '../src/utils/formatters';
-import { calculateHedgeCapacitiesAndWeights } from '../src/utils/consumptionHedge';
 import { filterAuditLogsByCenter, isLogLinkedToCenterUser, isGlobalReader, parseCenterList, isCenterManagerUser, sortCenterManagers, centerMatch } from '../src/utils/centerScope';
 import { InfoTip } from '../src/components/InfoTip';
 import { BusinessDateFilter } from '../src/components/BusinessDateFilter';
 import { getExecutionType, getExecutionTypeBadgeColor, EXECUTION_TYPE_EXPLANATIONS } from '../src/utils/executionType';
-import { persistDtcbLogs } from '../src/api';
-import { toastApiError } from '../src/api/client';
+import { persistDtcbLogs, fetchDtcbConfirmPreview, fetchMineralStatusesForIds, formatMineralMirrorFields, MineralWeightEntry, ConfirmationPreviewData } from '../src/api';
+import { sanitizeErrorMessage } from '../src/api/client';
+import { ConfirmationPreviewModal } from '../src/components/ConfirmationPreviewModal';
+import { MiningIdSelect } from '../src/components/MiningIdSelect';
+import { formatMoney, roundMoney } from '../src/utils/formatMoney';
 
 // Helper component for the expandable 3-tier theoretical value
 const TieredValueDisplay: React.FC<{ value: number }> = ({ value }) => {
@@ -243,13 +244,51 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
     }
   };
 
+  const resolveRoleConsumptionPreset = React.useCallback((): 'A' | 'B1' | 'B2' => {
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash || '';
+      const qIdx = hash.indexOf('?');
+      if (qIdx >= 0) {
+        const params = new URLSearchParams(hash.slice(qIdx + 1));
+        const p = params.get('preset');
+        if (p === 'A' || p === 'B1' || p === 'B2') return p;
+      }
+      try {
+        const saved = sessionStorage.getItem('shihe_consumption_preset');
+        if (saved === 'A' || saved === 'B1' || saved === 'B2') return saved;
+      } catch {
+        // ignore
+      }
+    }
+    const cat = String(user?.category || '');
+    const role = String(user?.role || '');
+    if (cat.includes('经管员') || role === 'operator' || role === Role.Operator) {
+      return 'B2';
+    }
+    if (cat.includes('产专') || role === 'value_collector' || role === Role.ValueCollector) {
+      return 'B1';
+    }
+    if (cat.includes('款专') || role === 'revenue_collector' || role === Role.RevenueCollector) {
+      return 'A';
+    }
+    return 'A';
+  }, [user?.category, user?.role]);
+
+  const initialPreset = resolveRoleConsumptionPreset();
+
   const [selectedOperatorId, setSelectedOperatorId] = useState<string>(user.id);
   const [recordedCollectorId, setRecordedCollectorId] = useState<string>('');
   const [selectedMiningId, setSelectedMiningId] = useState('');
   const [selectedType, setSelectedType] = useState<RefineType | ''>(RefineType.Enterprise);
-  const [selectedCategory, setSelectedCategory] = useState<RefineCategory>(RefineCategory.Revenue);
-  const [costCategory, setCostCategory] = useState<'A' | 'B' | 'C' | 'D'>('A');
-  const [valueConsumptionMode, setValueConsumptionMode] = useState<'B1' | 'B2'>('B1');
+  const [selectedCategory, setSelectedCategory] = useState<RefineCategory>(() =>
+    initialPreset === 'A' ? RefineCategory.Revenue : RefineCategory.Value
+  );
+  const [costCategory, setCostCategory] = useState<'A' | 'B' | 'C' | 'D'>(() =>
+    initialPreset === 'A' ? 'A' : 'B'
+  );
+  const [valueConsumptionMode, setValueConsumptionMode] = useState<'B1' | 'B2'>(() =>
+    initialPreset === 'B2' ? 'B2' : 'B1'
+  );
   const [payeeType, setPayeeType] = useState<'EMPLOYEE' | 'SUPPLIER' | 'PETTY_SETTLE'>('EMPLOYEE');
   const [payeeName, setPayeeName] = useState<string>('');
   const [payeeUserId, setPayeeUserId] = useState<string>('');
@@ -333,6 +372,60 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
     setSelectedOperatorId(user.id);
   }, [user.id]);
 
+  useEffect(() => {
+    const applyPreset = (preset: 'A' | 'B1' | 'B2') => {
+      setShowDeductionChannel(false);
+      if (preset === 'A') {
+        setCostCategory('A');
+        setSelectedCategory(RefineCategory.Revenue);
+      } else if (preset === 'B1') {
+        setCostCategory('B');
+        setValueConsumptionMode('B1');
+        setSelectedCategory(RefineCategory.Value);
+      } else if (preset === 'B2') {
+        setCostCategory('B');
+        setValueConsumptionMode('B2');
+        setSelectedCategory(RefineCategory.Value);
+      }
+    };
+
+    const syncFromNavigation = () => {
+      if (typeof window === 'undefined') return;
+      let explicitPreset: 'A' | 'B1' | 'B2' | null = null;
+      const hash = window.location.hash || '';
+      const qIdx = hash.indexOf('?');
+      if (qIdx >= 0) {
+        const params = new URLSearchParams(hash.slice(qIdx + 1));
+        const p = params.get('preset');
+        if (p === 'A' || p === 'B1' || p === 'B2') {
+          explicitPreset = p;
+        }
+      }
+      if (!explicitPreset) {
+        try {
+          const saved = sessionStorage.getItem('shihe_consumption_preset');
+          if (saved === 'A' || saved === 'B1' || saved === 'B2') {
+            explicitPreset = saved;
+            sessionStorage.removeItem('shihe_consumption_preset');
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (explicitPreset) {
+        applyPreset(explicitPreset);
+      } else {
+        applyPreset(resolveRoleConsumptionPreset());
+      }
+    };
+
+    syncFromNavigation();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('hashchange', syncFromNavigation);
+      return () => window.removeEventListener('hashchange', syncFromNavigation);
+    }
+  }, [resolveRoleConsumptionPreset]);
+
   const selectedOperator = useMemo(() => users.find(u => u.id === selectedOperatorId), [users, selectedOperatorId]);
   const availableResources = useMemo(() => {
     if (!selectedOperator) return [];
@@ -389,28 +482,42 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
     }
   }, [selectedMiningId, resources]);
 
-  // 获取当前选中的权重 (对冲后权重)
-  const hedgeInfo = useMemo(() => {
-    if (!selectedResource) return null;
-    const allResourceLogs = combinedAllLogs.filter(l => 
-      l && 
-      l.miningId === selectedMiningId && 
-      (l.status === AuditStatus.Confirmed || 
-       l.status === AuditStatus.Approved || 
-       (l.status as string) === '已确权' || 
-       (l.status as string) === '入库' || 
-       (l.status as string) === 'Confirmed' || 
-       (l.status as string) === 'Approved')
-    );
-    return calculateHedgeCapacitiesAndWeights(selectedResource, allResourceLogs);
-  }, [selectedResource, combinedAllLogs, selectedMiningId]);
+  // 从服务端矿山状态接口读取 C权 / B2权（按 miningId 去重，同一矿只请求一次，禁止前端按流水重算）
+  const [mineralWeightMap, setMineralWeightMap] = useState<Record<string, MineralWeightEntry>>({});
+  const fetchedMiningIdsRef = React.useRef<Set<string>>(new Set());
 
-  const revenueWeight = hedgeInfo ? hedgeInfo.cWeightRev : 1;
-  const valueWeight = hedgeInfo ? (hedgeInfo.cWeightVal * hedgeInfo.b2Weight) : 1;
+  useEffect(() => {
+    let cancelled = false;
+    fetchMineralStatusesForIds([selectedMiningId], fetchedMiningIdsRef.current)
+      .then((fetched) => {
+        if (cancelled || Object.keys(fetched).length === 0) return;
+        setMineralWeightMap((prev) => ({ ...prev, ...fetched }));
+      })
+      .catch(() => {
+        // 静默忽略，缺失显示「—」
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMiningId]);
 
-  const sharedWeight = useMemo(() => {
-    return selectedCategory === RefineCategory.Revenue ? revenueWeight : valueWeight;
-  }, [selectedCategory, revenueWeight, valueWeight]);
+  const serverWeights = useMemo(() => {
+    const cleanId = (selectedMiningId || '').trim();
+    const fromApi = cleanId ? mineralWeightMap[cleanId] : undefined;
+    const resC = (selectedResource as any)?.cWeight !== undefined && (selectedResource as any)?.cWeight !== null && Number.isFinite(Number((selectedResource as any).cWeight))
+      ? Number((selectedResource as any).cWeight)
+      : undefined;
+    const resB2 = (selectedResource as any)?.b2Weight !== undefined && (selectedResource as any)?.b2Weight !== null && Number.isFinite(Number((selectedResource as any).b2Weight))
+      ? Number((selectedResource as any).b2Weight)
+      : undefined;
+    const cWeight = fromApi?.cWeight ?? resC;
+    const b2Weight = fromApi?.b2Weight ?? resB2;
+    return {
+      cWeight,
+      b2Weight,
+      combined: cWeight !== undefined && b2Weight !== undefined ? cWeight * b2Weight : undefined,
+    };
+  }, [selectedMiningId, mineralWeightMap, selectedResource]);
 
   // 获取当前矿产适用的提炼系数（用于C类消耗预览）
   const currentFactor = useMemo(() => {
@@ -423,11 +530,12 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
     return 1.0;
   }, [selectedCategory, costCategory]);
 
+  // 申报页本地预估净额（仅展示/预估，最终入账以服务端确权结果为准）
   const calculatedNetValue = useMemo(() => {
     if (costCategory === 'C') {
-      return -(dynamicCost * currentFactor);
+      return roundMoney(-(dynamicCost * currentFactor));
     }
-    return -dynamicCost;
+    return roundMoney(-dynamicCost);
   }, [dynamicCost, costCategory, currentFactor]);
 
   const selectedCollector = useMemo(() => {
@@ -459,9 +567,87 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
     return (costCategory === 'B' && valueConsumptionMode === 'B2') || costCategory === 'C';
   }, [costCategory, valueConsumptionMode]);
 
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [isConfirmingSubmit, setIsConfirmingSubmit] = useState(false);
+  const [previewData, setPreviewData] = useState<ConfirmationPreviewData | null>(null);
+  const [pendingSubmit, setPendingSubmit] = useState<{
+    kind: 'normal' | 'fxdc';
+    draftLog: ValueCreationLog;
+  } | null>(null);
+
+  const handleCancelPreview = () => {
+    if (isConfirmingSubmit || isPreviewLoading) return;
+    setIsPreviewOpen(false);
+    setPreviewData(null);
+    setPendingSubmit(null);
+  };
+
+  const handleConfirmPreviewSubmit = async () => {
+    if (!pendingSubmit || isConfirmingSubmit) return;
+
+    if (isBroken) {
+      showAlert(`系统处于熔断状态，请等待至 ${new Date(retryAfter!).toLocaleTimeString()} 后重试。`);
+      return;
+    }
+
+    const { kind, draftLog } = pendingSubmit;
+    setIsConfirmingSubmit(true);
+    const toastId = toast.loading(kind === 'fxdc' ? '对冲申请提交中…' : '申报保存中…');
+
+    // 新消耗提报（含全局账号/管理员）仅提交本笔待确权新单，禁止拼接历史已确权单
+    const payload = [draftLog];
+
+    const executeSync = async () => {
+      const res = await persistDtcbLogs(payload);
+      recordSuccess();
+      if (res && res.workspaceVersion !== undefined) {
+        (window as any).workspaceVersion = res.workspaceVersion;
+      }
+    };
+
+    try {
+      await executeSync();
+      toast.dismiss(toastId);
+
+      onLogSubmit(draftLog);
+      if (kind === 'normal') {
+        setDynamicCost(0);
+        setPayeeType('EMPLOYEE');
+        setPayeeName('');
+        setPayeeUserId('');
+        setOriginalBorrowAmount(0);
+        setInvoices([{ id: '1', invoiceNo: '', amount: 0 }]);
+        setNeedBankMatch(false);
+      } else {
+        setDeductionAmount(0);
+      }
+
+      setIsPreviewOpen(false);
+      setPreviewData(null);
+      setPendingSubmit(null);
+
+      // 附录 R：提报落库成功使用站内弹窗明确回执，禁止仅 toast 冒充提报成功
+      showAlert(
+        kind === 'fxdc'
+          ? `非有效工时对冲申请（FXDC）已提交并落库。\n\n• 申报编号：#${draftLog.id}\n• 对冲金额：${formatMoney(draftLog.dynamicCost)} 积分\n• 归属月份：${draftLog.month || businessMonth}`
+          : `动态消耗申请已提交并落库。\n\n• 申报编号：#${draftLog.id}\n• 申报金额：${formatMoney(draftLog.dynamicCost)} 积分\n• 归属月份：${draftLog.month || businessMonth}`
+      );
+    } catch (err: any) {
+      toast.dismiss(toastId);
+      if (kind === 'normal') {
+        recordFailure(executeSync);
+      }
+      const errMsg = sanitizeErrorMessage(err?.message || (kind === 'fxdc' ? '对冲申请提交失败' : '申报保存失败'));
+      showAlert(`${kind === 'fxdc' ? '对冲申请提交失败' : '申报保存失败'}：${errMsg}`);
+    } finally {
+      setIsConfirmingSubmit(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isLocked('dc-submit')) return;
+    if (isLocked('dc-submit') || isPreviewLoading || isConfirmingSubmit) return;
     const isB2 = costCategory === 'B' && valueConsumptionMode === 'B2';
     const isD = costCategory === 'D';
     const isPayeeSectionActive = isB2 || isD;
@@ -502,8 +688,12 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
       }
     }
 
+    if (isBroken) {
+      showAlert(`系统处于熔断状态，请等待至 ${new Date(retryAfter!).toLocaleTimeString()} 后重试。`);
+      return;
+    }
+
     const categoryLabel = costCategory === 'B' && valueConsumptionMode === 'B2' ? 'B2' : costCategory;
-    const mineNotice = isD ? '【归属】经营单元公摊（无项目列支）' : `【矿山】${selectedMiningId}`;
     const effectivePayeeType = isPayeeSectionActive ? payeeType : 'EMPLOYEE';
     
     // 提炼纯姓名（户名，无业务后缀）
@@ -529,91 +719,67 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
       }
     }
 
-    const effectiveDynamicCost = effectivePayeeType === 'PETTY_SETTLE'
-      ? (invoiceTotal > 0 ? invoiceTotal : originalBorrowAmount)
-      : dynamicCost;
-
-    const payeeNotice = effectivePayeeType === 'SUPPLIER' 
-      ? `\n【支付对象】直付供应商 (${purePayeeName})` 
-      : (effectivePayeeType === 'PETTY_SETTLE'
-          ? `\n【支付对象】借支平账 (${purePayeeName})\n【原预借积分】${originalBorrowAmount.toLocaleString()}\n【发票合计】${invoiceTotal.toLocaleString()}\n【差额】${diffAmount.toLocaleString()} (${diffAmount > 0 && needBankMatch ? '需流水校验' : '强锁隔离不关联流水'})`
-          : `\n【支付对象】采集主体代付 (${purePayeeName})`);
-
-    showConfirm(
-      `确定提报动态消耗申请？\n\n【类别】${categoryLabel}类消耗\n${mineNotice}${payeeNotice}\n【数值】${Math.round(effectiveDynamicCost).toLocaleString()}\n【归属月份】${businessMonth}`,
-      async () => {
-        const status = AuditStatus.Pending;
-        const confirmationType = '消耗确权';
-
-        const newLog: ValueCreationLog = {
-          id: `${selectedCategory === RefineCategory.Revenue ? 'J' : 'M'}${(Date.now() % 100000000).toString().padStart(8, '0')}`,
-          miningId: isD ? '' : selectedMiningId,
-          rankId: selectedOperatorId,
-          recordedCollectorId: resolveSystemCollectorIdForWrite({
-            costCategory: costCategory,
-            valueConsumptionMode: selectedCategory === RefineCategory.Value && costCategory === 'B' ? valueConsumptionMode : undefined,
-            recordedCollectorId: recordedCollectorId
-          }),
-          category: selectedCategory,
-          type: selectedType as RefineType,
-          costCategory: selectedType === RefineType.NonEffectiveHours ? undefined : costCategory,
-          valueConsumptionMode: selectedCategory === RefineCategory.Value && costCategory === 'B' ? valueConsumptionMode : undefined,
-          payeeType: effectivePayeeType,
-          payMethod: effectivePayeeType === 'PETTY_SETTLE' ? 'PETTY_SETTLE' : undefined,
-          payeeName: purePayeeName,
-          payeeUserId: purePayeeUserId,
-          needBankMatch: effectivePayeeType === 'PETTY_SETTLE' ? (diffAmount > 0 && needBankMatch) : true,
-          originalBorrowAmount: effectivePayeeType === 'PETTY_SETTLE' ? originalBorrowAmount : undefined,
-          invoices: effectivePayeeType === 'PETTY_SETTLE' ? invoices.filter(i => i.invoiceNo.trim() || i.amount > 0) : undefined,
-          amount: 0,
-          rawAmount: 0,
-          dynamicCost: effectiveDynamicCost,
-          netValue: isD ? -effectiveDynamicCost : calculatedNetValue,
-          timestamp: Date.now(),
-          businessDate: businessDate,
-          month: businessDate.slice(0, 7),
-          status: status,
-          confirmationType: confirmationType as any
-        };
-
-        onLogSubmit(newLog);
-        setDynamicCost(0);
-        setPayeeType('EMPLOYEE');
-        setPayeeName('');
-        setPayeeUserId('');
-        setOriginalBorrowAmount(0);
-        setInvoices([{ id: '1', invoiceNo: '', amount: 0 }]);
-        setNeedBankMatch(false);
-        
-        const nextDtcb = [...dtcbLogsToUse, newLog];
-        const payload = isGlobalReader(user) ? nextDtcb : [newLog];
-        const toastId = toast.loading('申报保存中…');
-        
-        const executeSync = async () => {
-          const res = await persistDtcbLogs(payload);
-          recordSuccess();
-          if (res && res.workspaceVersion !== undefined) {
-            (window as any).workspaceVersion = res.workspaceVersion;
-          }
-          if (updateLastSyncedFingerprint) {
-            setTimeout(() => updateLastSyncedFingerprint(), 0);
-          }
-          toast.success('已落库', { id: toastId });
-        };
-
-        if (isBroken) {
-          showAlert(`系统处于熔断状态，请等待至 ${new Date(retryAfter!).toLocaleTimeString()} 后重试。`);
-          return;
-        }
-
-        try {
-          await executeSync();
-        } catch (err: any) {
-          recordFailure(executeSync);
-          toastApiError(err, '申报保存失败');
-        }
-      }
+    const effectiveDynamicCost = roundMoney(
+      effectivePayeeType === 'PETTY_SETTLE'
+        ? (invoiceTotal > 0 ? invoiceTotal : originalBorrowAmount)
+        : dynamicCost
     );
+
+    const draftLog: ValueCreationLog = {
+      id: `${selectedCategory === RefineCategory.Revenue ? 'J' : 'M'}${(Date.now() % 100000000).toString().padStart(8, '0')}`,
+      miningId: isD ? '' : selectedMiningId,
+      rankId: selectedOperatorId,
+      recordedCollectorId: resolveSystemCollectorIdForWrite({
+        costCategory: costCategory,
+        valueConsumptionMode: selectedCategory === RefineCategory.Value && costCategory === 'B' ? valueConsumptionMode : undefined,
+        recordedCollectorId: recordedCollectorId
+      }),
+      category: selectedCategory,
+      type: selectedType as RefineType,
+      costCategory: selectedType === RefineType.NonEffectiveHours ? undefined : costCategory,
+      valueConsumptionMode: selectedCategory === RefineCategory.Value && costCategory === 'B' ? valueConsumptionMode : undefined,
+      payeeType: effectivePayeeType,
+      payMethod: effectivePayeeType === 'PETTY_SETTLE' ? 'PETTY_SETTLE' : undefined,
+      payeeName: purePayeeName,
+      payeeUserId: purePayeeUserId,
+      needBankMatch: effectivePayeeType === 'PETTY_SETTLE' ? (diffAmount > 0 && needBankMatch) : true,
+      originalBorrowAmount: effectivePayeeType === 'PETTY_SETTLE' ? originalBorrowAmount : undefined,
+      invoices: effectivePayeeType === 'PETTY_SETTLE' ? invoices.filter(i => i.invoiceNo.trim() || i.amount > 0) : undefined,
+      amount: 0,
+      rawAmount: 0,
+      dynamicCost: effectiveDynamicCost,
+      // 预估，以服务端确权为准（不以硬编码系数作为最终账本权威）
+      netValue: roundMoney(isD ? -effectiveDynamicCost : calculatedNetValue),
+      timestamp: Date.now(),
+      businessDate: businessDate,
+      month: businessDate.slice(0, 7),
+      status: AuditStatus.Pending,
+      confirmationType: '消耗确权' as any
+    };
+
+    // 两段式提报：先调用只读试算 API，成功后再弹出试算弹窗，试算失败绝不写库
+    setIsPreviewLoading(true);
+    const loadingToastId = toast.loading('正在试算确权影响…');
+    try {
+      const preview = await fetchDtcbConfirmPreview({
+        draftLog,
+        kind: 'normal',
+        fallbackMeta: {
+          billNo: draftLog.id,
+          category: categoryLabel ? `${categoryLabel}类消耗` : String(selectedType),
+          amount: effectiveDynamicCost,
+        },
+      });
+      toast.dismiss(loadingToastId);
+      setPendingSubmit({ kind: 'normal', draftLog });
+      setPreviewData(preview);
+      setIsPreviewOpen(true);
+    } catch (err: any) {
+      toast.dismiss(loadingToastId);
+      showAlert(`确权影响试算失败，已中止提报：${sanitizeErrorMessage(err?.message || '请稍后重试')}`);
+    } finally {
+      setIsPreviewLoading(false);
+    }
   };
 
   const [deductionAmount, setDeductionAmount] = useState<number>(0);
@@ -626,69 +792,91 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
 
   const handleDeductionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isLocked('dc-deduction-submit')) return;
+    if (isLocked('dc-deduction-submit') || isPreviewLoading || isConfirmingSubmit) return;
     if (!deductionCollectorId || deductionAmount <= 0) {
       showAlert('请选择采集主体并输入有效对冲积分。');
       return;
     }
 
-    showConfirm(
-      `确定提交非有效工时对冲申请？\n\n【对冲数值】${Math.round(deductionAmount).toLocaleString()}\n【归属月份】${businessMonth}`,
-      async () => {
-        const deductionLog: ValueCreationLog = {
-          id: `J${(Date.now() % 100000000).toString().padStart(8, '0')}`,
-          miningId: 'FXDC',
-          rankId: deductionOperatorId,
-          recordedCollectorId: deductionCollectorId,
-          category: RefineCategory.Revenue, 
-          type: RefineType.NonEffectiveHours,
-          amount: 0,
-          rawAmount: 0,
-          dynamicCost: deductionAmount,
-          netValue: -deductionAmount,
-          timestamp: Date.now(),
-          businessDate: businessDate,
-          month: businessDate.slice(0, 7),
-          status: AuditStatus.Pending,
-          confirmationType: '消耗确权'
-        };
+    if (isBroken) {
+      showAlert(`系统处于熔断状态，请等待至 ${new Date(retryAfter!).toLocaleTimeString()} 后重试。`);
+      return;
+    }
 
-        onLogSubmit(deductionLog);
-        setDeductionAmount(0);
-        const toastId = toast.loading('对冲申请提交中…');
-        try {
-          const nextDtcb = [...dtcbLogsToUse, deductionLog];
-          const payload = isGlobalReader(user) ? nextDtcb : [deductionLog];
-          const res = await persistDtcbLogs(payload);
-          if (res && res.workspaceVersion !== undefined) {
-            (window as any).workspaceVersion = res.workspaceVersion;
-          }
-          if (updateLastSyncedFingerprint) {
-            setTimeout(() => updateLastSyncedFingerprint(), 0);
-          }
-          toast.success('已落库', { id: toastId });
-        } catch (err: any) {
-          toastApiError(err, '对冲申请提交失败');
-          toast.dismiss(toastId);
-        }
-      }
-    );
+    const roundedDeductionAmount = roundMoney(deductionAmount);
+    const deductionLog: ValueCreationLog = {
+      id: `J${(Date.now() % 100000000).toString().padStart(8, '0')}`,
+      miningId: 'FXDC',
+      rankId: deductionOperatorId,
+      recordedCollectorId: deductionCollectorId,
+      category: RefineCategory.Revenue, 
+      type: RefineType.NonEffectiveHours,
+      amount: 0,
+      rawAmount: 0,
+      dynamicCost: roundedDeductionAmount,
+      // 预估，以服务端确权为准
+      netValue: roundMoney(-roundedDeductionAmount),
+      timestamp: Date.now(),
+      businessDate: businessDate,
+      month: businessDate.slice(0, 7),
+      status: AuditStatus.Pending,
+      confirmationType: '消耗确权'
+    };
+
+    // 两段式提报：先调用只读试算 API，成功后再弹出试算弹窗，试算失败绝不写库
+    setIsPreviewLoading(true);
+    const loadingToastId = toast.loading('正在试算确权影响…');
+    try {
+      const preview = await fetchDtcbConfirmPreview({
+        draftLog: deductionLog,
+        kind: 'fxdc',
+        fallbackMeta: {
+          billNo: deductionLog.id,
+          category: 'FXDC 非有效工时对冲',
+          amount: deductionAmount,
+        },
+      });
+      toast.dismiss(loadingToastId);
+      setPendingSubmit({ kind: 'fxdc', draftLog: deductionLog });
+      setPreviewData(preview);
+      setIsPreviewOpen(true);
+    } catch (err: any) {
+      toast.dismiss(loadingToastId);
+      showAlert(`确权影响试算失败，已中止对冲申请：${sanitizeErrorMessage(err?.message || '请稍后重试')}`);
+    } finally {
+      setIsPreviewLoading(false);
+    }
   };
 
-  const exportToExcel = () => {
+  const exportToExcel = async () => {
     if (!canExport) {
       toast.error(EXPORT_DISABLED_TOOLTIP);
       return;
     }
+
+    let exportStatusMap = mineralWeightMap;
+    try {
+      const fetched = await fetchMineralStatusesForIds(
+        consumptionLogs.map(log => log?.miningId),
+        fetchedMiningIdsRef.current,
+      );
+      if (Object.keys(fetched).length > 0) {
+        exportStatusMap = { ...mineralWeightMap, ...fetched };
+        setMineralWeightMap(exportStatusMap);
+      }
+    } catch {
+      // 静默忽略，缺失显示「—」
+    }
+
     const dataToExport = consumptionLogs.map(log => {
-      const { cWeightValue, b2WeightValue, revLimitStr, valLimitCStr, valLimitB2Str } = calculateConsumptionMirrorFields(log, resources, combinedAllLogs);
+      const { cWeightNum, cWeightValue, b2WeightValue, revLimitStr, valLimitCStr, valLimitB2Str } = formatMineralMirrorFields(log, resources, exportStatusMap);
 
       return {
         '申报编号': log.id.startsWith('#') ? log.id : `#${log.id}`,
         '业务日期': resolveLogBusinessDate(log),
         '经营单元': users.find(u => u.id === log.rankId)?.center || '-',
         '提报时间': formatSubmissionTime(log.timestamp),
-        '矿山编号': log.miningId,
+        '项目编号': log.miningId,
         '采集主体': formatCollectorDisplay(log.recordedCollectorId, users),
         '支付对象类别': log.payeeType === 'SUPPLIER' ? '直付供应商' : (log.payeeType === 'PETTY_SETTLE' || log.payMethod === 'PETTY_SETTLE') ? '借支平账' : '采集主体代付',
         '对方户名': log.payeeName || '-',
@@ -696,7 +884,7 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
         '非效对冲': (log.type === RefineType.NonEffectiveHours || isNonEffectiveHoursEffective(log)) ? Math.round(getNonEffectiveHoursDeduction(log)) : 0,
         'A': log.costCategory === 'A' ? Math.round(log.dynamicCost) : 0,
         'C': log.costCategory === 'C' ? Math.round(log.dynamicCost) : 0,
-        'C权': Number(cWeightValue) < 0.8 ? `${cWeightValue} (低)` : cWeightValue,
+        'C权': cWeightNum !== undefined && cWeightNum < 0.8 ? `${cWeightValue} (低)` : cWeightValue,
         '款初/款当': revLimitStr,
         '产初/产当': valLimitCStr,
         'B1': (log.costCategory === 'B' && log.valueConsumptionMode === 'B1') ? Math.round(log.dynamicCost) : 0,
@@ -744,14 +932,31 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
     return consumptionLogs.slice(start, start + PAGE_SIZE);
   }, [consumptionLogs, currentPage]);
 
+  // 列表展示按 miningId 去重请求矿山状态（同一矿只请求一次）
+  useEffect(() => {
+    let cancelled = false;
+    fetchMineralStatusesForIds(
+      paginatedConsumptionLogs.map(log => log?.miningId),
+      fetchedMiningIdsRef.current,
+    )
+      .then((fetched) => {
+        if (cancelled || Object.keys(fetched).length === 0) return;
+        setMineralWeightMap((prev) => ({ ...prev, ...fetched }));
+      })
+      .catch(() => {
+        // 静默忽略，缺失显示「—」
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paginatedConsumptionLogs]);
+
   return (
     <div className="w-full space-y-4 md:space-y-6 font-sans text-[13px] text-[#1f2933] animate-in fade-in duration-300 pb-12">
       
       {/* 申报表单卡片 */}
-      <Card 
-        title={`${t('dynamic_consumption', '动态消耗')}申报`} 
-        noPadding
-        headerAction={
+      <Card noPadding>
+        <div className="px-4 md:px-6 py-3 border-b border-slate-100 flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-1.5 bg-slate-100/80 p-1 rounded-md border border-slate-200/60">
             <button
               type="button"
@@ -762,7 +967,7 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                   : 'text-slate-500 hover:text-slate-800'
               }`}
             >
-              常规{t('dynamic_consumption', '动态消耗')}
+              常规申报
             </button>
             <button
               type="button"
@@ -773,12 +978,12 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                   : 'text-rose-600 hover:bg-rose-50'
               }`}
             >
-              <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse"></span>
+              <span className="w-2 h-2 rounded-full bg-rose-400"></span>
               非有效工时对冲 (FXDC)
             </button>
           </div>
-        }
-      >
+          <span className="text-xs text-slate-500 font-medium">操作人：{user.name}</span>
+        </div>
         {showDeductionChannel ? (
           <form onSubmit={handleDeductionSubmit} className="p-4 md:p-6 space-y-6">
             <div className="bg-rose-50/70 border border-rose-200/80 p-4 rounded-md space-y-2">
@@ -792,7 +997,7 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                 </span>
               </div>
               <p className="text-xs text-rose-700/90 leading-relaxed">
-                用于离职或非有效工时等场景的刚性工资包冲减。提交后生成待确权单据（矿山编号：FXDC），审核通过后自动从对应经营单元和采集主体刚性中扣减。
+                用于离职或非有效工时等场景的刚性工资包冲减。提交后生成待确权单据（项目编号：FXDC），审核通过后自动从对应经营单元和采集主体刚性中扣减。
               </p>
             </div>
 
@@ -868,7 +1073,7 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
               {/* 4. 矿山编号 (固定为 FXDC) */}
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center h-4">
-                  冲抵矿山编号
+                  冲抵项目编号
                 </label>
                 <div className="flex items-center bg-rose-50 border border-rose-200 rounded-md px-3 py-2 h-10 text-[13px] font-mono font-bold text-rose-700">
                   FXDC (非有效工时对冲)
@@ -897,9 +1102,10 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                 <div className="flex items-end sm:pt-5.5">
                   <button
                     type="submit"
-                    className="w-full h-10 bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-black text-xs uppercase tracking-widest rounded-[4px] shadow-sm transition-all cursor-pointer flex items-center justify-center"
+                    disabled={isPreviewLoading || isConfirmingSubmit}
+                    className="w-full min-h-[40px] px-4 py-2 bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-black text-xs uppercase tracking-widest rounded-[4px] shadow-sm transition-all cursor-pointer flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    提交对冲申请 (FXDC)
+                    {isPreviewLoading ? '试算中...' : '提交对冲申请 (FXDC)'}
                   </button>
                 </div>
               </div>
@@ -1002,21 +1208,22 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
               </div>
             </div>
 
-            {/* 5. 冲抵矿山编号 */}
+            {/* 5. 冲抵项目编号 */}
             <div className="space-y-1.5">
               <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center h-4">
-                冲抵矿山编号 <span className="text-rose-500 ml-1 font-bold">*</span>
+                冲抵项目编号 <span className="text-rose-500 ml-1 font-bold">*</span>
               </label>
-              <select
+              <MiningIdSelect
+                resources={availableResources}
                 value={costCategory === 'D' ? '' : selectedMiningId}
-                onChange={(e) => setSelectedMiningId(e.target.value)}
+                onChange={setSelectedMiningId}
+                track={selectedCategory}
                 disabled={costCategory === 'D'}
-                className="w-full bg-white border border-slate-200 rounded-md px-3 py-2 text-[13px] font-bold text-slate-800 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/10 transition-all disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed cursor-pointer h-10 placeholder:text-[#94a3b8]"
                 required={costCategory !== 'D'}
-              >
-                <option value="">{costCategory === 'D' ? 'D类无项目列支（经营单元公摊）' : '匹配 矿山编号...'}</option>
-                {availableResources.map(r => <option key={r.id} value={r.id}>{r.id} ({r.types[0]})</option>)}
-              </select>
+                name="dynamicConsumptionMiningId"
+                placeholder={costCategory === 'D' ? 'D类无项目列支（经营单元公摊）' : '请选择项目编号...'}
+                emptyPlaceholder={costCategory === 'D' ? 'D类无项目列支（经营单元公摊）' : '暂无可用项目'}
+              />
             </div>
 
             {/* 6. 执行类型 */}
@@ -1038,23 +1245,23 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                     </span>
                   );
                 })() : (
-                  <span className="text-slate-400 text-xs">未选择矿山</span>
+                  <span className="text-slate-400 text-xs">未选择项目</span>
                 )}
               </div>
             </div>
 
-            {/* 7. 矿山状态 */}
+            {/* 7. 项目状态 */}
             <div className="space-y-1.5 sm:col-span-2">
               <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center h-4">
-                矿山状态
+                项目状态
               </label>
               <div className="flex items-center bg-white border border-slate-200 rounded-md px-3 py-2 h-10">
                 {costCategory === 'D' ? (
-                  <span className="text-blue-600 font-bold text-xs">经营单元公摊 (无需矿山)</span>
+                  <span className="text-blue-600 font-bold text-xs">经营单元公摊 (无需项目)</span>
                 ) : selectedResource ? (
                   <ProjectStatusBadge resource={selectedResource} />
                 ) : (
-                  <span className="text-slate-400 text-xs">未选择矿山</span>
+                  <span className="text-slate-400 text-xs">未选择项目</span>
                 )}
               </div>
             </div>
@@ -1071,13 +1278,13 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                   <span className="text-slate-500 font-sans text-[11px]">预览折减权：</span>
                   {selectedCategory === RefineCategory.Revenue ? (
                     <span className="text-blue-700 font-bold">
-                      款轨 C权: {revenueWeight < 1 ? revenueWeight.toFixed(4) : '1.0000'} | B2权: —
+                      款轨 C权: {serverWeights.cWeight !== undefined ? serverWeights.cWeight.toFixed(4) : '—'} | B2权: —
                     </span>
                   ) : (
                     <span className="text-emerald-700 font-bold">
-                      产轨综合权: {valueWeight < 1 ? valueWeight.toFixed(4) : '1.0000'}
+                      产轨综合权: {serverWeights.combined !== undefined ? serverWeights.combined.toFixed(4) : '—'}
                       <span className="text-slate-400 text-[10px] font-normal ml-1">
-                        (C权: {hedgeInfo ? hedgeInfo.cWeightVal.toFixed(4) : '1.0000'} × B2权: {hedgeInfo ? hedgeInfo.b2Weight.toFixed(4) : '1.0000'})
+                        (C权: {serverWeights.cWeight !== undefined ? serverWeights.cWeight.toFixed(4) : '—'} × B2权: {serverWeights.b2Weight !== undefined ? serverWeights.b2Weight.toFixed(4) : '—'})
                       </span>
                     </span>
                   )}
@@ -1506,9 +1713,10 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
               <div className="flex items-end sm:pt-5.5">
                 <button
                   type="submit"
-                  className="w-full h-10 bg-slate-900 hover:bg-blue-600 active:scale-95 text-white font-black text-xs uppercase tracking-widest rounded-md shadow-sm transition-all cursor-pointer flex items-center justify-center"
+                  disabled={isPreviewLoading || isConfirmingSubmit}
+                  className="w-full min-h-[40px] px-4 py-2 bg-slate-900 hover:bg-blue-600 active:scale-95 text-white font-black text-xs uppercase tracking-widest rounded-md shadow-sm transition-all cursor-pointer flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  提 交
+                  {isPreviewLoading ? '试算中...' : '提 交'}
                 </button>
               </div>
             </div>
@@ -1608,7 +1816,7 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
             </thead>
             <tbody className="divide-y divide-slate-100 bg-white text-[10px]">
               {paginatedConsumptionLogs.map(log => {
-                const { cWeightValue, b2WeightValue, revLimitStr, valLimitCStr, valLimitB2Str } = calculateConsumptionMirrorFields(log, resources, combinedAllLogs);
+                const { cWeightNum, cWeightValue, b2WeightValue, revLimitStr, valLimitCStr } = formatMineralMirrorFields(log, resources, mineralWeightMap);
 
                 return (
                   <tr key={log.id} className="hover:bg-slate-50 transition-colors">
@@ -1677,10 +1885,10 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                           {log.costCategory === 'A' ? <TieredValueDisplay value={log.dynamicCost} /> : '—'}
                         </td>
                         <td className="px-2.5 py-3 text-right font-mono font-bold text-slate-700 border-r border-slate-100 whitespace-nowrap">{log.costCategory === 'C' ? maskMoney(Math.round(log.dynamicCost)) : '—'}</td>
-                        <td className={`px-2.5 py-3 text-right font-mono border-r border-slate-100 whitespace-nowrap ${Number(cWeightValue) < 0.8 ? 'bg-amber-100/60 text-amber-900 font-bold' : 'text-slate-600'}`} title={Number(cWeightValue) < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
+                        <td className={`px-2.5 py-3 text-right font-mono border-r border-slate-100 whitespace-nowrap ${cWeightNum !== undefined && cWeightNum < 0.8 ? 'bg-amber-100/60 text-amber-900 font-bold' : 'text-slate-600'}`} title={cWeightNum !== undefined && cWeightNum < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
                           <span className="inline-flex items-center justify-end gap-1">
                             {cWeightValue || '—'}
-                            {Number(cWeightValue) < 0.8 && (
+                            {cWeightNum !== undefined && cWeightNum < 0.8 && (
                               <span className="px-1 py-0.2 text-[9px] bg-amber-500 text-white rounded font-black shadow-sm" title="当前 C 权低于 0.8，请确认风险。">
                                 ⚠️ 低
                               </span>
@@ -1755,6 +1963,15 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
         )}
       </Card>
 
+      <ConfirmationPreviewModal
+        isOpen={isPreviewOpen}
+        scene="dtcb_submit"
+        data={previewData}
+        loading={isPreviewLoading}
+        confirming={isConfirmingSubmit}
+        onCancel={handleCancelPreview}
+        onConfirm={handleConfirmPreviewSubmit}
+      />
       <CityGuardianModal state={modalState} onClose={closeModal} />
     </div>
   );

@@ -47,6 +47,7 @@ interface ReservoirProps {
   resources: MiningResource[];
   users: User[];
   transactions?: InternalTransaction[];
+  fhctzRecords?: any[];
   units: string[];
   currentUser?: User;
   systemConfig?: SystemConfig;
@@ -422,7 +423,7 @@ const ReservoirVisualizer: React.FC<{
   );
 };
 
-const Reservoir: React.FC<ReservoirProps> = ({ logs, auditLogs, resources, users, transactions = [], units, currentUser, systemConfig }) => {
+const Reservoir: React.FC<ReservoirProps> = ({ logs, auditLogs, resources, users, transactions = [], fhctzRecords = [], units, currentUser, systemConfig }) => {
   const { t } = useTerms();
   const canExport = useMemo(() => canExportExcel(currentUser, systemConfig), [currentUser, systemConfig]);
   const [selectedMonth, setSelectedMonth] = useState(() => getLocalMonthString()); // YYYY-MM
@@ -442,8 +443,15 @@ const Reservoir: React.FC<ReservoirProps> = ({ logs, auditLogs, resources, users
     return logs.filter(l => isLogInFilter(l, selectedMonth, startDate, endDate));
   }, [logs, selectedMonth, startDate, endDate]);
   
+  // 统筹补足只读：优先从 GET /api/workspace 的 fhctz / dividendPoolAdjustments 匹配 FH-YYYY-MM 且状态「已执行」
   const fhId = `FH-${effectiveMonth}`;
-  const fhctzRecord = transactions.find(t => t.id === fhId && t.status === TransactionStatus.Verified);
+  const fhctzRecord = useMemo(() => {
+    const serverRec = (fhctzRecords || []).find(
+      (r: any) => r && String(r.id ?? '').trim() === fhId && String(r.status ?? '').trim() === '已执行'
+    );
+    if (serverRec) return serverRec;
+    return transactions.find(t => t.id === fhId && t.status === TransactionStatus.Verified);
+  }, [fhctzRecords, transactions, fhId]);
 
   // 2. 全盘统计计算 (基于选定月份)
   const totalConfirmedRevenuePackage = useMemo(() => sumConfirmedRevenuePackage(filteredLogs, resources, users), [filteredLogs, resources, users]);
@@ -546,54 +554,43 @@ const Reservoir: React.FC<ReservoirProps> = ({ logs, auditLogs, resources, users
     exportWorkbook(wb, buildExcelFilename("统筹水库明细", startDate && endDate ? `${startDate}_${endDate}` : effectiveMonth));
   };
 
-  const finalSupplementValue = fhctzRecord ? fhctzRecord.amount : totalSupplement;
+  const hasExecutedFhctz = Boolean(fhctzRecord);
+  const finalSupplementValue = fhctzRecord ? (Number(fhctzRecord.amount) || 0) : totalSupplement;
   const coverageRatio = finalSupplementValue > 0 ? (platformCoordinationInflow / finalSupplementValue) * 100 : 100;
 
   return (
     <div className="space-y-6 md:space-y-8">
-      {/* 顶部主横幅与筛选操作区 */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 bg-white p-6 md:p-8 rounded-2xl border border-slate-200/80 shadow-sm">
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-2 text-blue-600">
-            <ShieldCheck className="w-5 h-5" />
-            <span className="text-[11px] font-bold uppercase tracking-widest bg-blue-50 text-blue-700 px-2.5 py-0.5 rounded-full border border-blue-100">
-              平台资产治理中心
-            </span>
-          </div>
-          <h2 className="text-2xl md:text-3xl font-black text-slate-900 tracking-tight">
-            {t('admin_management', '后台管理')} · 统筹水库管理
-          </h2>
-
-        </div>
+      {/* 顶栏筛选与导出工具条 */}
+      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
+        <BusinessDateFilter
+          month={startDate || endDate ? '' : selectedMonth}
+          onMonthChange={(m) => {
+            setSelectedMonth(m);
+            setStartDate('');
+            setEndDate('');
+          }}
+          startDate={startDate}
+          endDate={endDate}
+          onDateRangeChange={(s, e) => {
+            setStartDate(s);
+            setEndDate(e);
+            setSelectedMonth('');
+          }}
+          onClear={() => {
+            setSelectedMonth(getLocalMonthString());
+            setStartDate('');
+            setEndDate('');
+          }}
+        />
         
         <div className="flex flex-wrap items-center gap-3">
-          <BusinessDateFilter
-            month={startDate || endDate ? '' : selectedMonth}
-            onMonthChange={(m) => {
-              setSelectedMonth(m);
-              setStartDate('');
-              setEndDate('');
-            }}
-            startDate={startDate}
-            endDate={endDate}
-            onDateRangeChange={(s, e) => {
-              setStartDate(s);
-              setEndDate(e);
-              setSelectedMonth('');
-            }}
-            onClear={() => {
-              setSelectedMonth(getLocalMonthString());
-              setStartDate('');
-              setEndDate('');
-            }}
-          />
           <CostPrivacyToggle />
           <button 
             type="button"
             onClick={handleExport}
             disabled={!canExport}
             title={getExportButtonTitle(canExport, '导出明细报表')}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center shadow-sm ${
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center shadow-xs ${
               !canExport
                 ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed opacity-60'
                 : 'bg-slate-900 text-white hover:bg-slate-800 cursor-pointer'
@@ -624,12 +621,16 @@ const Reservoir: React.FC<ReservoirProps> = ({ logs, auditLogs, resources, users
           badge="刚性支出"
         />
         <StatCard 
-          label="全盘统筹补足额" 
+          label={hasExecutedFhctz ? '全盘统筹补足额' : '参考差额（尚未落库）'} 
           value={finalSupplementValue} 
-          subText={fhctzRecord ? '已由确权流水锁定' : '各单元薪资与收产包缺口合计'}
+          subText={
+            hasExecutedFhctz
+              ? `已落库 · 服务端月度任务已执行 (${fhId})`
+              : '尚未落库（每月 3 日后由服务端写入 fhctz，仅作参考提示）'
+          }
           accentColor="amber"
           icon={<Activity className="w-5 h-5 text-amber-600" />}
-          badge={coverageRatio >= 100 ? '覆盖充足' : '存在缺口'}
+          badge={hasExecutedFhctz ? '已落库' : '尚未落库'}
         />
         <StatCard 
           label="动态消耗积分 (C/B2)" 

@@ -1,5 +1,6 @@
 import { User, ValueCreationLog, MiningResource, AuditStatus, ValueEfficiencySnapshot, RefineCategory, Role } from '../../types';
-import { calculateHistoricalNetValue, getUserSalaryByMonth } from './business';
+import { getUserSalaryByMonth } from './business';
+import { resolveLogPackageNet } from './reconcileMiningFromLogs';
 import { aggregateUserMonthMetrics, calculateUserDCost, calculateBonusAllocation } from './bonusAllocation';
 import { isLogInFilter, resolveLogBusinessMonth } from './dateUtils';
 import { isNonEffectiveHoursEffective, isSalaryActiveForMonth } from './employmentStatus';
@@ -129,23 +130,36 @@ export function computePersonEvaluation(
   // 匹配规则：recordedCollectorId 优先，其次是 rankId 回退
   const matchUser = (l: ValueCreationLog) => l.recordedCollectorId === user.id || (!l.recordedCollectorId && l.rankId === user.id);
 
-  // 状态检查辅助函数
-  const isConfirmedOrApproved = (status?: any) => 
-    status === AuditStatus.Confirmed || 
-    status === AuditStatus.Approved || 
-    (status as string) === '已确权' || 
-    (status as string) === '入库';
+  // 附录 I 状态检查：仅已确权进入现金包（严禁把入库收款/产值混入包），并排除统筹补足与系统兜底
+  const isConfirmedOnly = (status?: any) => {
+    const normalized = String(status ?? '').trim();
+    const lower = normalized.toLowerCase();
+    return status === AuditStatus.Confirmed || normalized === '已确权' || lower === 'confirmed';
+  };
+
+  const isExcludedFromPackage = (l: ValueCreationLog) => {
+    if (isDynamicCostLog(l)) return true;
+    const confType = String((l as any).confirmationType ?? '').trim();
+    const logType = String((l as any).type ?? '').trim();
+    return (
+      confType === '系统兜底确权' ||
+      confType === '统筹补足' ||
+      logType === '统筹补足' ||
+      logType === '系统兜底' ||
+      l.miningId === 'RESERVOIR'
+    );
+  };
 
   // 产专待确权联动判断：必须同时为待确权且确权方式为「联动确权」
   const isLinkedPending = (l: ValueCreationLog) => 
     (l.status === AuditStatus.Pending || (l.status as string) === '待确权') && 
-    (l.confirmationType === '联动确权' || (l.confirmationType as string) === '联动');
+    (l.confirmationType === '联动确权' || (l.confirmationType as string) === '联动' || (l as any).isLinkage === true);
 
   const userCat = user.category || '';
   const isRevenueExpert = userCat.includes('款专');
   const isProdExpert = userCat.includes('产专') || userCat === '经管员高产专';
 
-  // --- 1. 月度收产包计算 ---
+  // --- 1. 月度收产包计算（严格按附录 I 累加库存 netValue）---
   let monthlyIncome = 0;
   let confirmedValueConfirmed = 0;
   let pendingValueConfirmed = 0;
@@ -154,60 +168,62 @@ export function computePersonEvaluation(
 
   if (isProdExpert) {
     // 产专（双行口径）：
-    // 现金行：仅已确权或入库产值
+    // 现金行：仅已确权产值（不含入库）
     const prodConfirmedMonthlyLogs = logs.filter(l => 
       matchUser(l) && 
-      !isDynamicCostLog(l) &&
+      !isExcludedFromPackage(l) &&
       (l.category === RefineCategory.Value || (l.category as string) === '产值') &&
-      isConfirmedOrApproved(l.status) &&
+      isConfirmedOnly(l.status) &&
       isLogInFilter(l, filterMonth, startDate, endDate)
     );
     // 虚拟行待确权增量：仅待确权且 confirmationType === '联动确权'
     const prodLinkedPendingMonthlyLogs = logs.filter(l => 
       matchUser(l) && 
-      !isDynamicCostLog(l) &&
+      !isExcludedFromPackage(l) &&
       (l.category === RefineCategory.Value || (l.category as string) === '产值') &&
       isLinkedPending(l) &&
       isLogInFilter(l, filterMonth, startDate, endDate)
     );
 
     confirmedValueConfirmed = prodConfirmedMonthlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
 
     pendingValueConfirmed = prodLinkedPendingMonthlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
 
     monthlyIncomeLower = confirmedValueConfirmed;
     monthlyIncomeUpper = confirmedValueConfirmed + pendingValueConfirmed;
     monthlyIncome = monthlyIncomeLower;
   } else if (isRevenueExpert) {
-    // 款专：仅已确权或入库的收款，不含任何待确权收款
+    // 款专：仅已确权收款（不含入库、不含待确权）
     const revenueMonthlyLogs = logs.filter(l => 
       matchUser(l) && 
-      !isDynamicCostLog(l) &&
+      !isExcludedFromPackage(l) &&
       (l.category === RefineCategory.Revenue || (l.category as string) === '收款') &&
-      isConfirmedOrApproved(l.status) &&
+      isConfirmedOnly(l.status) &&
       isLogInFilter(l, filterMonth, startDate, endDate)
     );
 
     monthlyIncome = revenueMonthlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
 
     monthlyIncomeLower = monthlyIncome;
     monthlyIncomeUpper = monthlyIncome;
   } else {
-    // 通用回退
-    const generalMonthlyLogs = logs.filter(l => 
-      matchUser(l) && 
-      !isDynamicCostLog(l) &&
-      isConfirmedOrApproved(l.status) &&
-      isLogInFilter(l, filterMonth, startDate, endDate)
-    );
+    // 通用回退（严格按附录 I：收款仅已确权；产值已确权或待确权联动）
+    const generalMonthlyLogs = logs.filter(l => {
+      if (!matchUser(l) || isExcludedFromPackage(l) || !isLogInFilter(l, filterMonth, startDate, endDate)) return false;
+      const isRev = l.category === RefineCategory.Revenue || (l.category as string) === '收款';
+      const isVal = l.category === RefineCategory.Value || (l.category as string) === '产值';
+      if (isRev) return isConfirmedOnly(l.status);
+      if (isVal) return isConfirmedOnly(l.status) || isLinkedPending(l);
+      return false;
+    });
     monthlyIncome = generalMonthlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
     monthlyIncomeLower = monthlyIncome;
     monthlyIncomeUpper = monthlyIncome;
@@ -291,15 +307,15 @@ export function computePersonEvaluation(
   if (isProdExpert) {
     const prodConfirmedYearlyLogs = logs.filter(l => 
       matchUser(l) && 
-      !isDynamicCostLog(l) &&
+      !isExcludedFromPackage(l) &&
       (l.category === RefineCategory.Value || (l.category as string) === '产值') &&
-      isConfirmedOrApproved(l.status) &&
+      isConfirmedOnly(l.status) &&
       resolveLogBusinessMonth(l).startsWith(currentYear) &&
       resolveLogBusinessMonth(l) <= refMonth
     );
     const prodLinkedPendingYearlyLogs = logs.filter(l => 
       matchUser(l) && 
-      !isDynamicCostLog(l) &&
+      !isExcludedFromPackage(l) &&
       (l.category === RefineCategory.Value || (l.category as string) === '产值') &&
       isLinkedPending(l) &&
       resolveLogBusinessMonth(l).startsWith(currentYear) &&
@@ -307,11 +323,11 @@ export function computePersonEvaluation(
     );
 
     const yearlyConfirmedValue = prodConfirmedYearlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
 
     const yearlyPendingValue = prodLinkedPendingYearlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
 
     yearlyIncomeLower = yearlyConfirmedValue;
@@ -320,29 +336,32 @@ export function computePersonEvaluation(
   } else if (isRevenueExpert) {
     const revenueYearlyLogs = logs.filter(l => 
       matchUser(l) && 
-      !isDynamicCostLog(l) &&
+      !isExcludedFromPackage(l) &&
       (l.category === RefineCategory.Revenue || (l.category as string) === '收款') &&
-      isConfirmedOrApproved(l.status) &&
+      isConfirmedOnly(l.status) &&
       resolveLogBusinessMonth(l).startsWith(currentYear) &&
       resolveLogBusinessMonth(l) <= refMonth
     );
 
     yearlyIncome = revenueYearlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
 
     yearlyIncomeLower = yearlyIncome;
     yearlyIncomeUpper = yearlyIncome;
   } else {
-    const generalYearlyLogs = logs.filter(l => 
-      matchUser(l) && 
-      !isDynamicCostLog(l) &&
-      isConfirmedOrApproved(l.status) &&
-      resolveLogBusinessMonth(l).startsWith(currentYear) &&
-      resolveLogBusinessMonth(l) <= refMonth
-    );
+    const generalYearlyLogs = logs.filter(l => {
+      if (!matchUser(l) || isExcludedFromPackage(l)) return false;
+      const m = resolveLogBusinessMonth(l);
+      if (!m.startsWith(currentYear) || m > refMonth) return false;
+      const isRev = l.category === RefineCategory.Revenue || (l.category as string) === '收款';
+      const isVal = l.category === RefineCategory.Value || (l.category as string) === '产值';
+      if (isRev) return isConfirmedOnly(l.status);
+      if (isVal) return isConfirmedOnly(l.status) || isLinkedPending(l);
+      return false;
+    });
     yearlyIncome = generalYearlyLogs.reduce((acc, log) => {
-      return acc + calculateHistoricalNetValue(log, resources, allUsers);
+      return acc + resolveLogPackageNet(log);
     }, 0);
     yearlyIncomeLower = yearlyIncome;
     yearlyIncomeUpper = yearlyIncome;
