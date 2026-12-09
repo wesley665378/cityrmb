@@ -1,5 +1,4 @@
-import { MiningResource, ValueCreationLog } from '../../types';
-import { calculateHedgeCapacitiesAndWeights } from './consumptionHedge';
+import { MiningResource } from '../../types';
 import { importNetAmount } from './purification';
 
 export { importNetAmount };
@@ -69,41 +68,6 @@ export function calibrateMiningResource(res: MiningResource): { resource: Mining
 export function calibrateMiningResources(resources: MiningResource[]): MiningResource[] {
   if (!Array.isArray(resources)) return resources;
   return resources.map(r => calibrateMiningResource(r).resource);
-}
-
-export function getCurrentRevenueCapacity(r: MiningResource, logs?: ValueCreationLog[]): number {
-  if (!r) return 0;
-  if (!logs) return getInitialRevenueCapacity(r);
-  return calculateHedgeCapacitiesAndWeights(r, logs).revCurrent;
-}
-
-export function getCurrentValueCapacity(r: MiningResource, logs?: ValueCreationLog[]): number {
-  if (!r) return 0;
-  if (!logs) return getInitialValueCapacity(r);
-  return calculateHedgeCapacitiesAndWeights(r, logs).valCurrent;
-}
-
-export function getCWeightRevenue(r: MiningResource, logs?: ValueCreationLog[]): number {
-  if (!r || !logs) return 1;
-  return calculateHedgeCapacitiesAndWeights(r, logs).cWeightRev;
-}
-
-export function getCWeightValue(r: MiningResource, logs?: ValueCreationLog[]): number {
-  if (!r || !logs) return 1;
-  return calculateHedgeCapacitiesAndWeights(r, logs).cWeightVal;
-}
-
-export function getB2WeightValue(r: MiningResource, logs?: ValueCreationLog[]): number {
-  if (!r || !logs) return 1;
-  return calculateHedgeCapacitiesAndWeights(r, logs).b2Weight;
-}
-
-export function getHedgedRevenueCapacity(r: MiningResource, logs?: ValueCreationLog[]): number {
-  return getCurrentRevenueCapacity(r, logs);
-}
-
-export function getHedgedValueCapacity(r: MiningResource, logs?: ValueCreationLog[]): number {
-  return getCurrentValueCapacity(r, logs);
 }
 
 export function mergeMiningResources(existing: MiningResource[], incoming: MiningResource[]): MiningResource[] {

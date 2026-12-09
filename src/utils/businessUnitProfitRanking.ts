@@ -160,7 +160,7 @@ export function computeUnitSingleMonth(
     cat === 'Value' ||
     cat === 'value';
 
-  // 状态兼容：已确权/入库/Confirmed/Approved
+  // 状态兼容：已确权/入库/Confirmed/Approved（收款包沿用此判定）
   const isConfirmedOrApproved = (status: any) =>
     status === AuditStatus.Confirmed ||
     status === AuditStatus.Approved ||
@@ -170,6 +170,13 @@ export function computeUnitSingleMonth(
     status === 'Approved' ||
     status === 'confirmed' ||
     status === 'approved';
+
+  // 已确权产兑包仅统计已确权产值，不把「入库 / 已入库 / Approved」算进产兑包
+  const isConfirmedValueOnly = (status: any) =>
+    status === AuditStatus.Confirmed ||
+    status === '已确权' ||
+    status === 'Confirmed' ||
+    status === 'confirmed';
 
   const isPendingStatus = (status: any) =>
     status === AuditStatus.Pending ||
@@ -192,11 +199,11 @@ export function computeUnitSingleMonth(
   );
   let revenuePackage = revenueLogs.reduce((sum, l) => sum + resolveLogPackageNet(l, resources, users), 0);
 
-  // 已确权产兑包：类别为产值；状态为已确权或入库（与收款对称）
+  // 已确权产兑包：类别为产值，仅统计状态为「已确权」的流水（不含入库/Approved）
   const confirmedValueLogs = monthLogs.filter(l => 
     isValueCategory(l.category) &&
     !isLogToExclude(l) &&
-    isConfirmedOrApproved(l.status) &&
+    isConfirmedValueOnly(l.status) &&
     isLogBelongsToUnit(l)
   );
   let confirmedValuePackage = confirmedValueLogs.reduce((sum, l) => sum + resolveLogPackageNet(l, resources, users), 0);
@@ -229,7 +236,7 @@ export function computeUnitSingleMonth(
     const fallbackValLogs = monthLogs.filter(l => {
       if (isLogToExclude(l)) return false;
       if (!isValueCategory(l.category)) return false;
-      if (!isConfirmedOrApproved(l.status)) return false;
+      if (!isConfirmedValueOnly(l.status)) return false;
       const collector = users.find(u => u && (u.id === l.recordedCollectorId || u.userId === l.recordedCollectorId));
       return collector ? centerMatch(collector.center, unitName) : false;
     });

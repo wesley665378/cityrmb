@@ -14,7 +14,7 @@ import { formatMoney } from '../src/utils/formatMoney';
 import { UI_LABELS } from '../src/constants/uiLabels';
 import { isSystemAdmin, canExportExcel, getExportButtonTitle, EXPORT_DISABLED_TOOLTIP } from '../src/utils/accessControl';
 import { aggregateMiningQuadrantsFromLogs } from '../src/utils/purification';
-import { getInitialRevenueCapacity, getInitialValueCapacity, getCurrentRevenueCapacity, getCurrentValueCapacity } from '../src/utils/miningCapacity';
+import { getInitialRevenueCapacity, getInitialValueCapacity } from '../src/utils/miningCapacity';
 import {
   getLocalDateString,
   getLocalMonthString,
@@ -333,6 +333,7 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
   const selectedResource = useMemo(() => {
     return availableMiningResources.find(r => r.id === miningId);
   }, [availableMiningResources, miningId]);
+
 
   const valueLogs = useMemo(() => {
     return jzczLogs ?? logs.filter(l => l.confirmationType !== '消耗确权' && l.confirmationType !== '手动确权' && !isDynamicCostLog(l));
@@ -1156,7 +1157,9 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
                                       <h5 className="text-xs font-bold text-emerald-600 flex items-center">
                                         {UI_LABELS.VALUE}
                                       </h5>
-                                      <span className="text-xs text-slate-400">产初: {getInitialValueCapacity(selectedResource).toLocaleString()} | 产当: {getCurrentValueCapacity(selectedResource, valueLogs).toLocaleString()}</span>
+                                      <span className="text-xs text-slate-400">
+                                        产初: {getInitialValueCapacity(selectedResource).toLocaleString()} | 产当: —
+                                      </span>
                                     </div>
                                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                                       {[
@@ -1178,7 +1181,9 @@ const InternalTransactions: React.FC<InternalTransactionsProps> = ({
                                       <h5 className="text-xs font-bold text-amber-600 flex items-center">
                                         {UI_LABELS.REVENUE}
                                       </h5>
-                                      <span className="text-xs text-slate-400">款初: {getInitialRevenueCapacity(selectedResource).toLocaleString()} | 款当: {getCurrentRevenueCapacity(selectedResource, valueLogs).toLocaleString()}</span>
+                                      <span className="text-xs text-slate-400">
+                                        款初: {getInitialRevenueCapacity(selectedResource).toLocaleString()} | 款当: —
+                                      </span>
                                     </div>
                                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                                       {[

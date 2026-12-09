@@ -2138,7 +2138,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                           <span className="text-[10px] font-black text-yellow-700 uppercase tracking-widest flex items-center gap-1">
                             <span>🪙</span> {UI_LABELS.REVENUE_RAIL}
                           </span>
-                          <span className="text-[9px] font-bold text-slate-400">款当: {formatMoney(q.revenue.capacity)}</span>
+                          <span className="text-[9px] font-bold text-slate-400">款当: —</span>
                         </div>
                         <div className="grid grid-cols-2 gap-2">
                           <div className="bg-white px-2.5 py-2 rounded-xl border border-slate-200 flex items-center justify-between shadow-2xs">
@@ -2176,7 +2176,7 @@ const Dashboard: React.FC<DashboardProps> = ({ logs = [], jzczLogs, auditLogs, u
                           <span className="text-[10px] font-black text-emerald-700 uppercase tracking-widest flex items-center gap-1">
                             <span>💎</span> {UI_LABELS.VALUE_RAIL}
                           </span>
-                          <span className="text-[9px] font-bold text-slate-400">产当: {formatMoney(q.value.capacity)}</span>
+                          <span className="text-[9px] font-bold text-slate-400">产当: —</span>
                         </div>
                         <div className="grid grid-cols-2 gap-2">
                           <div className="bg-white px-2.5 py-2 rounded-xl border border-slate-200 flex items-center justify-between shadow-2xs">

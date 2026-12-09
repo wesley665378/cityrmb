@@ -178,18 +178,10 @@ export function formatMineralMirrorFields(
 
   const revInitial = getInitialRevenueCapacity(res);
   const valInitial = getInitialValueCapacity(res);
-  const revCurrent =
-    typeof statusEntry?.mineral?.revenueCapacity === 'number' && Number.isFinite(statusEntry.mineral.revenueCapacity)
-      ? statusEntry.mineral.revenueCapacity
-      : (typeof res.revenueCapacity === 'number' && Number.isFinite(res.revenueCapacity) ? res.revenueCapacity : revInitial);
-  const valCurrent =
-    typeof statusEntry?.mineral?.valueCapacity === 'number' && Number.isFinite(statusEntry.mineral.valueCapacity)
-      ? statusEntry.mineral.valueCapacity
-      : (typeof res.valueCapacity === 'number' && Number.isFinite(res.valueCapacity) ? res.valueCapacity : valInitial);
 
-  const revLimitStr = `${Math.round(revInitial).toLocaleString()} / ${Math.round(revCurrent).toLocaleString()}`;
-  const valLimitCStr = `${Math.round(valInitial).toLocaleString()} / ${Math.round(valCurrent).toLocaleString()}`;
-  const valLimitB2Str = `${Math.round(valInitial).toLocaleString()} / ${Math.round(valCurrent).toLocaleString()}`;
+  const revLimitStr = `${Math.round(revInitial).toLocaleString()} / —`;
+  const valLimitCStr = `${Math.round(valInitial).toLocaleString()} / —`;
+  const valLimitB2Str = `${Math.round(valInitial).toLocaleString()} / —`;
 
   return {
     cWeightNum: cw,

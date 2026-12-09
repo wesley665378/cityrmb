@@ -1,5 +1,4 @@
 import { MiningResource, ValueCreationLog, AuditStatus, RefineCategory, RefineType, User } from '../../types';
-import { getInitialRevenueCapacity, getInitialValueCapacity } from './miningCapacity';
 import { importNetAmount } from './purification';
 import { TIER_COEFFICIENTS } from '../constants/coefficients';
 import { isDynamicCostLog, isCreationCategoryLog } from './costCategory';
@@ -71,55 +70,6 @@ export function calculateAccruedCosts(miningId: string, allLogs: ValueCreationLo
     .reduce((sum, l) => sum + (l.dynamicCost !== undefined && l.dynamicCost !== null && Number(l.dynamicCost) !== 0 ? Math.abs(Number(l.dynamicCost)) : Math.abs(Number(l.amount) || 0)), 0);
 
   return { C, B2 };
-}
-
-export function calculateHedgeCapacitiesAndWeights(resource?: MiningResource | null, allLogs?: ValueCreationLog[] | null) {
-  if (!resource || !resource.id) {
-    return {
-      revInitial: 0,
-      valInitial: 0,
-      revCurrent: 0,
-      valCurrent: 0,
-      cWeightRev: 1,
-      cWeightVal: 1,
-      b2Weight: 1,
-      C: 0,
-      B2: 0,
-      N: 0
-    };
-  }
-
-  const { C, B2 } = calculateAccruedCosts(resource.id, allLogs || []);
-  const revInitial = getInitialRevenueCapacity(resource);
-  const valInitial = getInitialValueCapacity(resource);
-
-  // N = round(款初) (款初已是净值)
-  const N = Math.round(revInitial);
-
-  // C权 = (N − ΣC) / N (N=0 时 C权=1)
-  const cWeight = N > 0 ? Math.max(0, (N - C) / N) : 1;
-
-  // B2权 = (N − ΣC − ΣB2) / (N − ΣC) (N−ΣC=0 时 B2权=1)
-  const denominatorB2 = N - C;
-  const b2Weight = denominatorB2 > 0 ? Math.max(0, (denominatorB2 - B2) / denominatorB2) : 1;
-
-  // 款当 = max(0, 款初 - C)
-  const revCurrent = Math.max(0, revInitial - C);
-  // 产当 = max(0, 产初 - C - B2)
-  const valCurrent = Math.max(0, valInitial - C - B2);
-
-  return {
-    revInitial,
-    valInitial,
-    revCurrent,
-    valCurrent,
-    cWeightRev: cWeight,
-    cWeightVal: cWeight,
-    b2Weight,
-    C,
-    B2,
-    N
-  };
 }
 
 /**

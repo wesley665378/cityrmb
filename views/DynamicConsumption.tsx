@@ -22,17 +22,6 @@ import { formatAuditStatusLabel } from '../src/utils/statusDisplay';
 import { resolveSystemCollectorIdForWrite } from '../src/utils/collector';
 import { isDynamicCostLog } from '../src/utils/costCategory';
 import { useTerms } from '../src/hooks/useTerms';
-import {
-  getInitialRevenueCapacity,
-  getInitialValueCapacity,
-  getCurrentRevenueCapacity,
-  getCurrentValueCapacity,
-  getCWeightRevenue,
-  getCWeightValue,
-  getB2WeightValue,
-  getHedgedRevenueCapacity,
-  getHedgedValueCapacity
-} from '../src/utils/miningCapacity';
 import { getNonEffectiveHoursDeduction } from '../src/utils/nonEffectiveHours';
 import {
   getLocalDateString,
@@ -504,39 +493,27 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
   const serverWeights = useMemo(() => {
     const cleanId = (selectedMiningId || '').trim();
     const fromApi = cleanId ? mineralWeightMap[cleanId] : undefined;
-    const resC = (selectedResource as any)?.cWeight !== undefined && (selectedResource as any)?.cWeight !== null && Number.isFinite(Number((selectedResource as any).cWeight))
-      ? Number((selectedResource as any).cWeight)
+    const cWeight = typeof fromApi?.cWeight === 'number' && Number.isFinite(fromApi.cWeight)
+      ? fromApi.cWeight
       : undefined;
-    const resB2 = (selectedResource as any)?.b2Weight !== undefined && (selectedResource as any)?.b2Weight !== null && Number.isFinite(Number((selectedResource as any).b2Weight))
-      ? Number((selectedResource as any).b2Weight)
+    const b2Weight = typeof fromApi?.b2Weight === 'number' && Number.isFinite(fromApi.b2Weight)
+      ? fromApi.b2Weight
       : undefined;
-    const cWeight = fromApi?.cWeight ?? resC;
-    const b2Weight = fromApi?.b2Weight ?? resB2;
     return {
       cWeight,
       b2Weight,
       combined: cWeight !== undefined && b2Weight !== undefined ? cWeight * b2Weight : undefined,
     };
-  }, [selectedMiningId, mineralWeightMap, selectedResource]);
+  }, [selectedMiningId, mineralWeightMap]);
 
-  // 获取当前矿产适用的提炼系数（用于C类消耗预览）
-  const currentFactor = useMemo(() => {
-    if (costCategory === 'C') {
-      if (selectedCategory === RefineCategory.Revenue) {
-        return 0.27 + 0.2 + 0.3;
-      }
-      return 0.53 + 0.60 + 0.50 + 0.52;
-    }
-    return 1.0;
-  }, [selectedCategory, costCategory]);
-
-  // 申报页本地预估净额（仅展示/预估，最终入账以服务端确权结果为准）
-  const calculatedNetValue = useMemo(() => {
-    if (costCategory === 'C') {
-      return roundMoney(-(dynamicCost * currentFactor));
+  // 申报页本地预估净额（仅展示：C类不以多档系数相加估算，显示「—」；A/B/D类展示申报积分相反数；最终入账以服务端确权为准）
+  const isNonEffectiveHours = selectedType === RefineType.NonEffectiveHours;
+  const previewNetValue = useMemo<number | undefined>(() => {
+    if (!isNonEffectiveHours && costCategory === 'C') {
+      return undefined;
     }
     return roundMoney(-dynamicCost);
-  }, [dynamicCost, costCategory, currentFactor]);
+  }, [dynamicCost, costCategory, isNonEffectiveHours]);
 
   const selectedCollector = useMemo(() => {
     return users.find(u => u.id === recordedCollectorId);
@@ -748,8 +725,8 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
       amount: 0,
       rawAmount: 0,
       dynamicCost: effectiveDynamicCost,
-      // 预估，以服务端确权为准（不以硬编码系数作为最终账本权威）
-      netValue: roundMoney(isD ? -effectiveDynamicCost : calculatedNetValue),
+      // 预估，以服务端确权为准（C类不以多档系数相加估算）
+      netValue: roundMoney(isD ? -effectiveDynamicCost : (costCategory === 'C' ? 0 : -effectiveDynamicCost)),
       timestamp: Date.now(),
       businessDate: businessDate,
       month: businessDate.slice(0, 7),
@@ -1719,6 +1696,18 @@ const DynamicConsumption: React.FC<DynamicConsumptionProps> = ({
                   {isPreviewLoading ? '试算中...' : '提 交'}
                 </button>
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 px-3.5 py-2.5 rounded-md text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-slate-500">预估净额</span>
+                <span className="font-mono font-black text-slate-800 [font-variant-numeric:tabular-nums]">
+                  {previewNetValue !== undefined ? formatMoney(previewNetValue) : '—'}
+                </span>
+              </div>
+              <span className="text-[11px] font-medium text-slate-500">
+                最终入账以服务端确权为准
+              </span>
             </div>
 
             <div className="bg-slate-50 border-l-2 border-blue-600 p-3 rounded-md text-xs text-slate-500 leading-relaxed">

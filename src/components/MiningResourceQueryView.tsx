@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { 
   MiningResource, 
   ValueCreationLog, 
@@ -14,7 +14,9 @@ import { deriveProjectStatus } from '../utils/projectStatus';
 import { formatProjectStatusLabel } from '../utils/statusDisplay';
 import { calculateSingleResourceQuadrants } from '../utils/purification';
 import { calculateHistoricalNetValue } from '../utils/business';
-import { calculateHedgeCapacitiesAndWeights, calculateInjectedAmount, getRawInputAmount } from '../utils/consumptionHedge';
+import { calculateAccruedCosts, calculateInjectedAmount, getRawInputAmount } from '../utils/consumptionHedge';
+import { getInitialRevenueCapacity, getInitialValueCapacity } from '../utils/miningCapacity';
+import { fetchMineralStatus, isValidStatusMiningId, MineralWeightEntry } from '../api/resources';
 import { InfoTip } from './InfoTip';
 import { exportWorkbook, buildExcelFilename, XLSX } from '../utils/excelIo';
 import { canExportExcel, getExportButtonTitle, EXPORT_DISABLED_TOOLTIP } from '../utils/accessControl';
@@ -79,24 +81,51 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
     return Array.from(map.values());
   }, [logs, dtcbLogs, normQueryId]);
 
-  // 【1 矿山主档数据计算】
+  // 【1 矿山主档数据：权重与款当/产当只读服务端 GET /api/minerals/:id/status，禁止本地重算】
   const projectStatusInfo = useMemo(() => deriveProjectStatus(resource), [resource]);
 
-  const hedgeInfo = useMemo(() => {
-    return calculateHedgeCapacitiesAndWeights(resource, allRelevantLogs);
-  }, [resource, allRelevantLogs]);
+  const [mineralStatus, setMineralStatus] = useState<MineralWeightEntry | null>(null);
 
-  const {
-    revInitial: initialRev,
-    valInitial: initialVal,
-    revCurrent: currentRev,
-    valCurrent: currentVal,
-    cWeightRev,
-    cWeightVal,
-    b2Weight,
-    C: totalC,
-    B2: totalB2
-  } = hedgeInfo;
+  useEffect(() => {
+    const cleanId = (resource?.id || '').trim();
+    setMineralStatus(null);
+    if (!isValidStatusMiningId(cleanId)) return;
+    let cancelled = false;
+    fetchMineralStatus(cleanId)
+      .then((status) => {
+        if (cancelled) return;
+        setMineralStatus({
+          cWeight: status.cWeight,
+          b2Weight: status.b2Weight,
+          mineral: status.mineral,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setMineralStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [resource?.id]);
+
+  const initialRev = useMemo(() => getInitialRevenueCapacity(resource), [resource]);
+  const initialVal = useMemo(() => getInitialValueCapacity(resource), [resource]);
+
+
+  const cWeight = useMemo(() => {
+    const val = mineralStatus?.cWeight;
+    return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+  }, [mineralStatus]);
+
+  const b2Weight = useMemo(() => {
+    const val = mineralStatus?.b2Weight;
+    return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+  }, [mineralStatus]);
+
+  const { C: totalC, B2: totalB2 } = useMemo(
+    () => calculateAccruedCosts(resource.id, allRelevantLogs),
+    [resource.id, allRelevantLogs]
+  );
 
   // 收款轨/产值轨进度四格 (与创造页同矿四格同源：用 jzcz 流水聚合，禁止只读矿山 JSON confirmed*)
   const quadrants = useMemo(() => {
@@ -192,13 +221,13 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
       { '属性': '收款系数', '数值': resource.customRevenueFactor !== undefined ? resource.customRevenueFactor : '—' },
       { '属性': '产值系数', '数值': resource.customValueFactor !== undefined ? resource.customValueFactor : '—' },
       { '属性': '款初', '数值': Math.round(initialRev) },
-      { '属性': '款当', '数值': Math.round(currentRev) },
+      { '属性': '款当', '数值': '—' },
       { '属性': '产初', '数值': Math.round(initialVal) },
-      { '属性': '产当', '数值': Math.round(currentVal) },
+      { '属性': '产当', '数值': '—' },
       { '属性': '已确权/入库C合计', '数值': Math.round(totalC) },
       { '属性': '已确权/入库B2合计', '数值': Math.round(totalB2) },
-      { '属性': 'C权', '数值': `${(cWeightRev * 100).toFixed(2)}%` },
-      { '属性': 'B2权', '数值': `${(b2Weight * 100).toFixed(2)}%` },
+      { '属性': 'C权', '数值': cWeight !== undefined ? `${(cWeight * 100).toFixed(2)}%` : '—' },
+      { '属性': 'B2权', '数值': b2Weight !== undefined ? `${(b2Weight * 100).toFixed(2)}%` : '—' },
       { '属性': '收款轨_待确权', '数值': Math.round(quadrants.revenue.pending) },
       { '属性': '收款轨_已确权', '数值': Math.round(quadrants.revenue.confirmed) },
       { '属性': '收款轨_未确权', '数值': Math.round(quadrants.revenue.unconfirmed) },
@@ -226,8 +255,8 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
         '注入积分': rawInj,
         '收款包': isRev ? pkgNet : '—',
         '产兑包': !isRev ? pkgNet : '—',
-        'C权': isRev ? (cWeightRev < 0.8 ? `${(cWeightRev * 100).toFixed(2)}% (低)` : `${(cWeightRev * 100).toFixed(2)}%`) : (cWeightVal < 0.8 ? `${(cWeightVal * 100).toFixed(2)}% (低)` : `${(cWeightVal * 100).toFixed(2)}%`),
-        'B2权': !isRev ? `${(b2Weight * 100).toFixed(2)}%` : '—',
+        'C权': cWeight !== undefined ? (cWeight < 0.8 ? `${(cWeight * 100).toFixed(2)}% (低)` : `${(cWeight * 100).toFixed(2)}%`) : '—',
+        'B2权': isRev ? '—' : (b2Weight !== undefined ? `${(b2Weight * 100).toFixed(2)}%` : '—'),
       };
     });
     const wsJzcz = XLSX.utils.json_to_sheet(jzczExportData);
@@ -238,9 +267,9 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
       const costType = (l as any).consumptionType || (l.costCategory === 'B' ? (l as any).valueConsumptionMode || 'B2' : l.costCategory) || 'A';
       let relatedWeight = '—';
       if (costType === 'C') {
-        relatedWeight = `C权 ${(cWeightRev * 100).toFixed(2)}%`;
+        relatedWeight = cWeight !== undefined ? `C权 ${(cWeight * 100).toFixed(2)}%` : '—';
       } else if (costType === 'B2') {
-        relatedWeight = `B2权 ${(b2Weight * 100).toFixed(2)}%`;
+        relatedWeight = b2Weight !== undefined ? `B2权 ${(b2Weight * 100).toFixed(2)}%` : '—';
       }
 
       return {
@@ -419,14 +448,14 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
           </div>
           <div className="p-3.5 bg-amber-100/70 border border-amber-300/80 rounded-2xl">
             <div className="flex items-center gap-1">
-              <span className="text-[10px] font-bold text-amber-800 block">款当 (max(0,款初−C))</span>
+              <span className="text-[10px] font-bold text-amber-800 block">款当</span>
               <InfoTip 
                 title="款当说明"
-                content="款当表示当前可用于对冲 C 类成本的收款额度。计算公式：max(0, 款初 - ΣC)。"
+                content="当前矿山状态接口仅返回初限，款当暂以「—」展示，前端不根据流水重算。"
               />
             </div>
             <span className="text-base font-black text-amber-950 font-mono mt-0.5 block">
-              {formatMoney(currentRev)}
+              —
             </span>
           </div>
           <div className="p-3.5 bg-emerald-50/70 border border-emerald-200/80 rounded-2xl">
@@ -437,14 +466,14 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
           </div>
           <div className="p-3.5 bg-emerald-100/70 border border-emerald-300/80 rounded-2xl">
             <div className="flex items-center gap-1">
-              <span className="text-[10px] font-bold text-emerald-800 block">产当 (max(0,产初−C−B2))</span>
+              <span className="text-[10px] font-bold text-emerald-800 block">产当</span>
               <InfoTip 
                 title="产当说明"
-                content="产当表示当前可用于对冲 C 类及 B2 类成本的产值额度。计算公式：max(0, 产初 - ΣC - ΣB2)。"
+                content="当前矿山状态接口仅返回初限，产当暂以「—」展示，前端不根据流水重算。"
               />
             </div>
             <span className="text-base font-black text-emerald-950 font-mono mt-0.5 block">
-              {formatMoney(currentVal)}
+              —
             </span>
           </div>
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl">
@@ -466,20 +495,18 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
                 title="权指标说明"
                 content={
                   <div className="space-y-2">
-                    <p><b>N (基数)</b> = round(款初)</p>
-                    <p><b>C权</b> = (N − ΣC) / N <span className="text-slate-400 font-normal">(N=0时为1)</span></p>
-                    <p><b>B2权</b> = (N − ΣC − ΣB2) / (N − ΣC) <span className="text-slate-400 font-normal">(分母=0时为1)</span></p>
+                    <p>C 权与 B2 权由服务端矿山状态接口返回，无数据时显示「—」。</p>
                     <p className="border-t border-slate-700 pt-1 mt-1 text-amber-400">收款套 C权；产值套 C权 × B2权。</p>
                   </div>
                 }
               />
             </div>
             <div className="text-[11px] font-mono font-black text-indigo-950 space-y-0.5 mt-0.5">
-              <div className={`flex items-center gap-1 ${cWeightRev < 0.8 ? 'text-amber-700 font-bold bg-amber-100/80 px-1.5 py-0.5 rounded' : ''}`} title={cWeightRev < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
-                <span>C权: {(cWeightRev * 100).toFixed(2)}%</span>
-                {cWeightRev < 0.8 && <span className="px-1 py-0.2 text-[9px] bg-amber-500 text-white rounded font-black">⚠️低</span>}
+              <div className={`flex items-center gap-1 ${cWeight !== undefined && cWeight < 0.8 ? 'text-amber-700 font-bold bg-amber-100/80 px-1.5 py-0.5 rounded' : ''}`} title={cWeight !== undefined && cWeight < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
+                <span>C权: {cWeight !== undefined ? `${(cWeight * 100).toFixed(2)}%` : '—'}</span>
+                {cWeight !== undefined && cWeight < 0.8 && <span className="px-1 py-0.2 text-[9px] bg-amber-500 text-white rounded font-black">⚠️低</span>}
               </div>
-              <div>B2权: {(b2Weight * 100).toFixed(2)}%</div>
+              <div>B2权: {b2Weight !== undefined ? `${(b2Weight * 100).toFixed(2)}%` : '—'}</div>
             </div>
           </div>
         </div>
@@ -644,10 +671,10 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
                       <td className="py-2 px-3 text-right font-mono font-bold text-emerald-600">
                         {!isRev ? formatMoney(pkgNet) : '—'}
                       </td>
-                      <td className={`py-2 px-3 text-right font-mono ${(isRev ? cWeightRev : cWeightVal) < 0.8 ? 'bg-amber-100/60 text-amber-900 font-bold' : 'text-slate-600'}`} title={(isRev ? cWeightRev : cWeightVal) < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
+                      <td className={`py-2 px-3 text-right font-mono ${cWeight !== undefined && cWeight < 0.8 ? 'bg-amber-100/60 text-amber-900 font-bold' : 'text-slate-600'}`} title={cWeight !== undefined && cWeight < 0.8 ? "当前 C 权低于 0.8，请确认风险。" : undefined}>
                         <span className="inline-flex items-center justify-end gap-1">
-                          {isRev ? `${(cWeightRev * 100).toFixed(2)}%` : `${(cWeightVal * 100).toFixed(2)}%`}
-                          {(isRev ? cWeightRev : cWeightVal) < 0.8 && (
+                          {cWeight !== undefined ? `${(cWeight * 100).toFixed(2)}%` : '—'}
+                          {cWeight !== undefined && cWeight < 0.8 && (
                             <span className="px-1 py-0.2 text-[9px] bg-amber-500 text-white rounded font-black shadow-sm" title="当前 C 权低于 0.8，请确认风险。">
                               ⚠️ 低
                             </span>
@@ -655,7 +682,7 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
                         </span>
                       </td>
                       <td className="py-2 px-3 text-right font-mono text-slate-600">
-                        {!isRev ? `${(b2Weight * 100).toFixed(2)}%` : '—'}
+                        {isRev ? '—' : (b2Weight !== undefined ? `${(b2Weight * 100).toFixed(2)}%` : '—')}
                       </td>
                     </tr>
                   );
@@ -711,9 +738,9 @@ export const MiningResourceQueryView: React.FC<MiningResourceQueryViewProps> = (
                   const costType = (l as any).consumptionType || (l.costCategory === 'B' ? (l as any).valueConsumptionMode || 'B2' : l.costCategory) || 'A';
                   let relatedWeight = '—';
                   if (costType === 'C') {
-                    relatedWeight = `C权 ${(cWeightRev * 100).toFixed(2)}%`;
+                    relatedWeight = cWeight !== undefined ? `C权 ${(cWeight * 100).toFixed(2)}%` : '—';
                   } else if (costType === 'B2') {
-                    relatedWeight = `B2权 ${(b2Weight * 100).toFixed(2)}%`;
+                    relatedWeight = b2Weight !== undefined ? `B2权 ${(b2Weight * 100).toFixed(2)}%` : '—';
                   }
 
                   const rawCost = Math.round(l.amount || l.rawAmount || l.dynamicCost || 0);
